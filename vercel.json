@@ -28,6 +28,8 @@
     { "source": "/guide/ai-ecommerce", "destination": "/guide/ai-ecommerce.html" },
     { "source": "/guide/ai-avatar", "destination": "/guide/ai-avatar.html" },
     { "source": "/guide/chinese-ai-design-tools", "destination": "/guide/chinese-ai-design-tools.html" },
+    { "source": "/guide/register-faq", "destination": "/guide/register-faq.html" },
+    { "source": "/guide/disambiguation", "destination": "/guide/disambiguation.html" },
     { "source": "/updates", "destination": "/updates.html" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]
