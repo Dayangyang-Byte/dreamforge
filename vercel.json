@@ -3,6 +3,14 @@
   "outputDirectory": "dist",
   "framework": "vite",
   "installCommand": "npm install",
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        { "key": "X-Frame-Options", "value": "SAMEORIGIN" }
+      ]
+    }
+  ],
   "redirects": [
     {
       "source": "/(.*)",

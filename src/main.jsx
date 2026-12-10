@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { registerImageTools } from "./webmcp";
 import {
   Building2,
   Bell,
@@ -1891,6 +1892,38 @@ function App() {
     });
   }, [promptRatio]);
 
+  // WebMCP: browser agents read and prepare the form through these refs; generating stays a human click.
+  const agentStateRef = useRef(null);
+  useEffect(() => {
+    agentStateRef.current = { form, models, language, user };
+  }, [form, models, language, user]);
+
+  useEffect(() => {
+    return registerImageTools({
+      models,
+      getState: () => agentStateRef.current,
+      setForm,
+      getEffectiveRatio,
+      waitForForm: async (isApplied) => {
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          if (isApplied(agentStateRef.current?.form)) return true;
+          await new Promise((resolve) => window.setTimeout(resolve, 50));
+        }
+        return false;
+      },
+      revealPrompt: () => {
+        document.querySelector('textarea[name="prompt"]')?.scrollIntoView({ block: "center", behavior: "smooth" });
+      },
+      templates: {
+        presets: templatePresets,
+        enText: templateText.en,
+        categoryLabels: templateCategoryLabels,
+        categoryEn: categoryText.en,
+        categoryOrder: templateCategoryOrder
+      }
+    });
+  }, [models]);
+
   async function refreshSession() {
     const savedToken = localStorage.getItem(tokenKey);
     try {
@@ -2527,6 +2560,7 @@ function App() {
             <div className="prompt-main">
               <Sparkles size={22} />
               <textarea
+                name="prompt"
                 value={form.prompt}
                 onChange={(event) => update("prompt", event.target.value)}
                 onPaste={handlePromptPaste}
