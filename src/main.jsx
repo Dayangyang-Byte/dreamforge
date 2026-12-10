@@ -89,7 +89,8 @@ const fallbackModels = [
       { id: "4k", label: "4K", description: "超清大图", creditCost: 5 }
     ]
   },
-  { id: "nannabanan", label: "🍌 Nannabanan", creditCost: 2, qualityOptions: [] }
+  { id: "nannabanan", label: "🍌 Nannabanan", creditCost: 2, qualityOptions: [] },
+  { id: "gpt25", label: "GPT Image 2.5", creditCost: 5, qualityOptions: [] }
 ];
 
 const modelText = {
