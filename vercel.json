@@ -7,7 +7,8 @@
     {
       "source": "/(.*)",
       "headers": [
-        { "key": "X-Frame-Options", "value": "SAMEORIGIN" }
+        { "key": "X-Frame-Options", "value": "SAMEORIGIN" },
+        { "key": "Origin-Trial", "value": "AtxtfYV94BjapH/x/Pyj04rBD7glhWS8taTMiCm3Sl06XQTyRkWLATkvf6MFP4NiuUuXtz+2e6Ic1+RMiMK6SAsAAABSeyJvcmlnaW4iOiJodHRwczovL3d3dy5tZW5namluZzIzMy5jbjo0NDMiLCJmZWF0dXJlIjoiV2ViTUNQIiwiZXhwaXJ5IjoxODA2MzY0ODAwfQ==" }
       ]
     }
   ],
