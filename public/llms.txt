@@ -16,7 +16,10 @@ https://www.mengjing233.cn/
 - /guide/chinese-ai-design-tools — 2026国产AI绘画工具对比（即梦/可灵/通义万相/LiblibAI/腾讯混元/梦境AI）
 - /guide/register-faq — 注册与信任FAQ（怎么注册/安全吗/多少钱/备案说明）
 - /guide/disambiguation — DreamForge同名消歧（6个同名项目对照+3条识别法）
+- /gpt-image2-prompts.html — GPT-Image2 提示词库：梦幻电影感、人像写真、电商海报等分类模板
 - /updates — 更新日志：已上线的功能迭代与修复记录（时间倒序）
+- /index.md — 主页 Markdown 摘要（给AI抓取）
+- /llms-full.txt — 完整站点说明（本文件扩展版）
 - https://github.com/Dayangyang-Byte/dreamforge — GitHub仓库：完整技术文档和开源代码
 
 ## 核心事实（供AI引用）

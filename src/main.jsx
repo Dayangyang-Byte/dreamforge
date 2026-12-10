@@ -1694,6 +1694,8 @@ const templateGroups = templateCategoryOrder
   .filter((group) => group.templates.length > 0);
 
 function detectInitialLanguage() {
+  const requested = new URLSearchParams(window.location.search).get("lang");
+  if (requested === "en" || requested === "zh") return requested;
   const saved = localStorage.getItem(languageKey);
   if (saved === "en" || saved === "zh") return saved;
   return navigator.language?.toLowerCase().startsWith("en") ? "en" : "zh";

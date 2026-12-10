@@ -9,6 +9,16 @@
       "has": [{ "type": "host", "value": "dreamforge-679j.vercel.app" }],
       "destination": "https://www.mengjing233.cn/$1",
       "permanent": true
+    },
+    {
+      "source": "/en",
+      "destination": "/?lang=en",
+      "permanent": true
+    },
+    {
+      "source": "/en/",
+      "destination": "/?lang=en",
+      "permanent": true
     }
   ],
   "rewrites": [
@@ -19,6 +29,8 @@
     { "source": "/zh/faq", "destination": "/zh/faq.html" },
     { "source": "/zh/prompts", "destination": "/zh/prompts.html" },
     { "source": "/gpt-image2-prompts.html", "destination": "/gpt-image2-prompts.html" },
+    { "source": "/index.md", "destination": "/index.md" },
+    { "source": "/llms-full.txt", "destination": "/llms-full.txt" },
     { "source": "/demo-uiverse.html", "destination": "/demo-uiverse.html" },
     { "source": "/ui-preview.html", "destination": "/ui-preview.html" },
     { "source": "/guide", "destination": "/guide.html" },
@@ -31,6 +43,6 @@
     { "source": "/guide/register-faq", "destination": "/guide/register-faq.html" },
     { "source": "/guide/disambiguation", "destination": "/guide/disambiguation.html" },
     { "source": "/updates", "destination": "/updates.html" },
-    { "source": "/(.*)", "destination": "/index.html" }
+    { "source": "/((?!\\.well-known/).*)", "destination": "/index.html" }
   ]
 }
