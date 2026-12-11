@@ -15,6 +15,12 @@
   "redirects": [
     {
       "source": "/(.*)",
+      "has": [{ "type": "host", "value": "mengjing233.cn" }],
+      "destination": "https://www.mengjing233.cn/$1",
+      "permanent": true
+    },
+    {
+      "source": "/(.*)",
       "has": [{ "type": "host", "value": "dreamforge-679j.vercel.app" }],
       "destination": "https://www.mengjing233.cn/$1",
       "permanent": true

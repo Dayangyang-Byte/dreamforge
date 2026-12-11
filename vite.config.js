@@ -6,12 +6,19 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        // 手动代码分割，避免单文件过大导致变量名冲突
-        manualChunks: {
-          'vendor-react': ['react', 'react-dom'],
-          'vendor-icons': ['lucide-react'],
+        // 函数式 manualChunks：把 react 本体、lucide 图标真正拆成独立长期缓存包。
+        // 之前用对象式 'vendor-react': ['react','react-dom'] 没生效（react 被并进主包），
+        // 这里按模块路径匹配，确保 react/react-dom 落到 vendor-react 里。
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return
+          if (id.includes('react-dom') || id.includes('/react/') || id.includes('scheduler')) {
+            return 'vendor-react'
+          }
+          if (id.includes('lucide-react')) {
+            return 'vendor-icons'
+          }
+          return 'vendor-lib'
         },
-        // 使用更长的变量名，避免冲突
         chunkFileNames: 'assets/[name]-[hash].js',
         entryFileNames: 'assets/[name]-[hash].js',
         assetFileNames: 'assets/[name]-[hash].[ext]',

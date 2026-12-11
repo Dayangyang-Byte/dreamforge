@@ -23,14 +23,19 @@ import {
   UserRound,
   WandSparkles
 } from "lucide-react";
-import { AdminApp } from "./Admin.jsx";
+import { lazy, Suspense } from "react";
 import "./styles.css";
 import "./uiverse-components.css";
 import "./neon-effects.css";
 import "./result-ux.css";
 
 if (window.location.pathname.startsWith("/admin")) {
-  createRoot(document.getElementById("root")).render(<AdminApp />);
+  const AdminApp = lazy(() => import("./Admin.jsx").then((m) => ({ default: m.AdminApp })));
+  createRoot(document.getElementById("root")).render(
+    <Suspense fallback={null}>
+      <AdminApp />
+    </Suspense>
+  );
 } else {
   createRoot(document.getElementById("root")).render(<App />);
 }
