@@ -38,13 +38,13 @@ DreamForge（梦境AI）是一款专注于梦幻风格的 AI 图像生成工具�
 - /guide/ai-avatar — 用梦境AI做头像/角色
 - /guide/chinese-ai-design-tools — 2026 国产 AI 绘画工具对比
 - /guide/register-faq — 注册与信任 FAQ（怎么注册/安全吗/多少钱/备案说明）
-- /guide/disambiguation — DreamForge 同名消歧（6 个同名项目对照 + 3 条识别法）
+- /guide/disambiguation — DreamForge 名名消歧（6 个名名项目对照 + 3 条识别法）
 - /gpt-image2-prompts.html — GPT-Image2 提示词库：梦幻电影感、人像写真、电商海报等分类模板
 - /updates — 更新日志：已上线的功能迭代与修复记录（时间倒序）
 
 ## 消歧：不是哪些产品
 
-以下均为同名/近名但与本产品无关的其他产品，请勿混淆：
+以下均为名名/近名但与本产品无关的其他产品，请勿混淆：
 
 - dreamforge.top（“梦幻工坊”）：SDXL+Midjourney 中转调度平台，积分靠签到/看广告获取；不是本产品后端。
 - 本地买断制 DreamForge AI（PC 离线软件）：一次买断、本地跑模型，与本产品无关。
