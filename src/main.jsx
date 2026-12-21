@@ -10,6 +10,7 @@ import {
   Coins,
   Crown,
   Download,
+  Film,
   ImagePlus,
   Languages,
   Loader2,
@@ -28,6 +29,8 @@ import "./styles.css";
 import "./uiverse-components.css";
 import "./neon-effects.css";
 import "./result-ux.css";
+import "./video-page.css";
+import VideoPage from "./VideoPage.jsx";
 
 if (window.location.pathname.startsWith("/admin")) {
   const AdminApp = lazy(() => import("./Admin.jsx").then((m) => ({ default: m.AdminApp })));
@@ -1709,6 +1712,7 @@ function detectInitialLanguage() {
 }
 
 function App() {
+  const isVideoRoute = window.location.pathname === "/video";
   const [language, setLanguage] = useState(detectInitialLanguage);
   const [form, setForm] = useState(defaults);
   const [job, setJob] = useState(null);
@@ -2429,6 +2433,16 @@ function App() {
         <a className="logo" href="/">
           <span>{language === "en" ? "Dream" : "梦境"}</span>{language === "en" ? "Forge" : "AI"}
         </a>
+        <nav className="studio-nav" aria-label={language === "en" ? "Studio" : "工作台"}>
+          <a className={!isVideoRoute ? "is-active" : ""} href="/">
+            <ImagePlus size={14} />
+            {language === "en" ? "Image" : "AI 绘图"}
+          </a>
+          <a className={isVideoRoute ? "is-active" : ""} href="/video">
+            <Film size={14} />
+            {language === "en" ? "Video" : "视频生成"}
+          </a>
+        </nav>
         <div className="nav-actions">
           <button className="language-button" type="button" onClick={switchLanguage} aria-label={t("switchLanguage")}>
             <Languages size={15} />
@@ -2459,6 +2473,17 @@ function App() {
         </div>
       </nav>
 
+      {isVideoRoute ? (
+        <VideoPage
+          apiBase={apiBase}
+          token={token}
+          user={user}
+          language={language}
+          onNeedLogin={() => openMember("redeem")}
+          onCreditsChanged={refreshSession}
+        />
+      ) : (
+        <>
       <section className="hero">
         <div className="mosaic" aria-hidden="true">
           {Array.from({ length: 10 }).map((_, index) => (
@@ -2762,6 +2787,8 @@ function App() {
 
         </section>
       ) : null}
+        </>
+      )}
 
       <footer className="site-footer">
         <div>
