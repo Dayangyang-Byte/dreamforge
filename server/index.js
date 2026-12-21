@@ -52,6 +52,11 @@ import {
   upsertRedeemCode,
   upsertUser
 } from "./db.js";
+import {
+  initVideoTables,
+  listAdminVideoJobs
+} from "./video-db.js";
+import { createVideoService, VideoServiceError } from "./video-service.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -65,7 +70,9 @@ validateGptImageApiRouting();
 const app = express();
 app.set("etag", false);
 const port = Number(process.env.PORT || 8787);
-const appRuntimeDir = path.resolve(projectRoot, "..", "_runtime", "image-gen-studio");
+const appRuntimeDir = process.env.APP_RUNTIME_DIR
+  ? path.resolve(process.env.APP_RUNTIME_DIR)
+  : path.resolve(projectRoot, "..", "_runtime", "image-gen-studio");
 const jobsDir = path.join(appRuntimeDir, "jobs");
 const generatedDir = path.join(appRuntimeDir, "generated");
 const thumbnailsDir = path.join(appRuntimeDir, "thumbnails");
@@ -78,6 +85,8 @@ const adminSessions = new Set();
 const adminPassword = process.env.ADMIN_PASSWORD || "";
 
 initDatabase(dbPath);
+initVideoTables();
+const videoService = createVideoService({ runtimeDir: appRuntimeDir });
 
 const modelRegistry = {
   forge: {
@@ -183,6 +192,120 @@ app.get("/api/health", (_req, res) => {
     providers: publicProviderStatus(),
     visionAnalyzer: publicVisionAnalyzer()
   });
+});
+
+app.use(
+  "/video-media/frames",
+  express.static(videoService.directories.framesDir, { maxAge: "30d", immutable: true })
+);
+app.use(
+  "/video-media/videos",
+  express.static(videoService.directories.videosDir, { maxAge: "30d", immutable: true })
+);
+
+app.get("/api/video/config", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ config: videoService.publicConfig() });
+});
+
+app.get("/api/video/jobs", async (req, res) => {
+  try {
+    const { user } = await requireUser(req);
+    const jobs = await videoService.listJobs(user.account, req.query.limit || 12);
+    const active = await videoService.getActiveForAccount(user.account);
+    res.json({
+      jobs: jobs.map((job) => videoService.publicJob(job)),
+      activeJob: active ? videoService.publicJob(active) : null
+    });
+  } catch (error) {
+    res.status(401).json({ error: error.message || "请先登录" });
+  }
+});
+
+app.get("/api/video/jobs/:id", async (req, res) => {
+  try {
+    const { user } = await requireUser(req);
+    const job = await videoService.getJobForAccount(req.params.id, user.account);
+    if (!job) return res.status(404).json({ error: "视频任务不存在" });
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ job: videoService.publicJob(job) });
+  } catch (error) {
+    res.status(401).json({ error: error.message || "请先登录" });
+  }
+});
+
+app.post("/api/video/jobs", async (req, res) => {
+  let user;
+  try {
+    ({ user } = await requireUser(req));
+    req.auditAction = "create_video_job";
+    req.auditAccount = user.account;
+    const prompt = String(req.body?.prompt || "").trim();
+    const risk = checkPromptSafety(prompt);
+    if (!risk.ok) {
+      return res.status(400).json({ error: risk.message, code: "PROMPT_REJECTED" });
+    }
+    const idempotencyKey = String(req.headers["x-idempotency-key"] || req.body?.idempotencyKey || "").trim();
+    const result = await videoService.createJob({
+      account: user.account,
+      modelId: req.body?.modelId,
+      duration: req.body?.duration,
+      prompt,
+      frameDataUrl: req.body?.frameDataUrl,
+      idempotencyKey,
+      ip: getClientIp(req)
+    });
+    req.auditDetail = { jobId: result.job?.id || "", duplicate: Boolean(result.duplicate) };
+    res.status(result.duplicate ? 200 : 201).json({
+      job: videoService.publicJob(result.job),
+      duplicate: Boolean(result.duplicate),
+      credits: result.credits
+    });
+  } catch (error) {
+    if (error instanceof VideoServiceError) {
+      return res.status(error.status).json({
+        error: error.message,
+        code: error.code,
+        activeJob: error.activeJob || undefined
+      });
+    }
+    console.warn("[video] create job failed:", error?.message || error);
+    res.status(500).json({ error: "视频任务创建失败，请稍后重试", code: "VIDEO_CREATE_FAILED" });
+  }
+});
+
+app.get("/api/admin/video-jobs", async (req, res) => {
+  try {
+    requireAdmin(req);
+    const jobs = listAdminVideoJobs({ status: req.query.status || "", limit: req.query.limit || 30 });
+    res.json({ jobs });
+  } catch (error) {
+    res.status(401).json({ error: error.message || "Unauthorized" });
+  }
+});
+
+app.post("/api/admin/video-jobs/:id/resolve", async (req, res) => {
+  try {
+    requireAdmin(req);
+    req.auditAction = "admin_resolve_video_job";
+    const action = String(req.body?.action || "").trim();
+    if (action === "sync") {
+      const job = await videoService.adminSyncJob(req.params.id);
+      req.auditDetail = { jobId: req.params.id, action };
+      return res.json({ job: videoService.publicJob(job) });
+    }
+    if (action === "refund") {
+      const result = await videoService.adminRefundJob(req.params.id, req.body?.reason || "");
+      req.auditDetail = { jobId: req.params.id, action, refunded: result.refunded };
+      return res.json({ job: videoService.publicJob(result.job), refunded: result.refunded });
+    }
+    res.status(400).json({ error: "action 仅支持 sync 或 refund" });
+  } catch (error) {
+    if (error instanceof VideoServiceError) {
+      return res.status(error.status).json({ error: error.message, code: error.code });
+    }
+    res.status(400).json({ error: error.message || "处理视频任务失败" });
+  }
 });
 
 app.get("/api/announcement", (_req, res) => {
@@ -6028,7 +6151,8 @@ app.use(express.static(distDir, {
 // SPA 白名单路由：只对这些入口返回 index.html（修复软404：乱路径一律真404）
 const SPA_ENTRY_ROUTES = new Set([
   "/",
-  "/member"
+  "/member",
+  "/video"
 ]);
 const SPA_ENTRY_PREFIXES = ["/admin"];
 
@@ -6042,7 +6166,9 @@ app.get(/^(?!\/api).*/, async (req, res, next) => {
     }
     await fs.access(path.join(distDir, "index.html"));
     res.setHeader("Cache-Control", "no-store");
-    res.sendFile(path.join(distDir, "index.html"));
+    // root keeps the SPA entry working when the project lives under a dot-directory
+    // (Express sendFile otherwise treats segments such as .worktrees as dotfiles).
+    res.sendFile("index.html", { root: distDir });
   } catch (error) {
     next();
   }
@@ -6053,3 +6179,5 @@ const host = process.env.HOST || "127.0.0.1";
 app.listen(port, host, () => {
   console.log(`DreamForge listening on http://${host}:${port}`);
 });
+
+videoService.startPoller();

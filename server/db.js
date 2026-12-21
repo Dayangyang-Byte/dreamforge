@@ -9,6 +9,18 @@ export function initDatabase(dbPath) {
   db = new DatabaseSync(dbPath);
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      account TEXT PRIMARY KEY,
+      password_hash TEXT NOT NULL,
+      credits INTEGER NOT NULL DEFAULT 0,
+      token TEXT,
+      ip TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      token_issued_at TEXT
+    );
+  `);
   // 幂等迁移：老库补列
   try {
     db.exec("ALTER TABLE users ADD COLUMN token_issued_at TEXT");
