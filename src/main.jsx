@@ -31,6 +31,7 @@ import "./neon-effects.css";
 import "./result-ux.css";
 import "./video-page.css";
 import VideoPage from "./VideoPage.jsx";
+import PromoFilm from "./PromoFilm.jsx";
 
 if (window.location.pathname.startsWith("/admin")) {
   const AdminApp = lazy(() => import("./Admin.jsx").then((m) => ({ default: m.AdminApp })));
@@ -2698,6 +2699,8 @@ function App() {
           </div>
         </div>
       </section>
+
+      <PromoFilm language={language} />
 
       {loading && !job?.images?.length ? (
         <section className="result-sheet generating-sheet" aria-busy="true">
