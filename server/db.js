@@ -306,7 +306,7 @@ function ensureCreditLogsColumns() {
   }
 }
 
-function getChinaDayRange(date = new Date()) {
+export function getChinaDayRange(date = new Date()) {
   const chinaOffsetMs = 8 * 60 * 60 * 1000;
   const chinaDate = new Date(date.getTime() + chinaOffsetMs);
   const startUtcMs = Date.UTC(
@@ -1614,6 +1614,10 @@ function dbLogToPublicLog(row) {
 }
 
 function dbCreditTraceLogToRuntime(row) {
+  const code = String(row.code || "");
+  const videoPrefix = code.startsWith("video_refund:") ? "video_refund:" : code.startsWith("video:") ? "video:" : "";
+  const videoJobId = videoPrefix ? code.slice(videoPrefix.length) : "";
+  const isVideo = Boolean(videoJobId) || row.quality === "video";
   return {
     id: row.id,
     account: row.account || "",
@@ -1624,6 +1628,8 @@ function dbCreditTraceLogToRuntime(row) {
     model: row.model || "",
     quality: row.quality || "",
     prompt: row.prompt || "",
+    isVideo,
+    videoJobId,
     createdAt: row.created_at || ""
   };
 }

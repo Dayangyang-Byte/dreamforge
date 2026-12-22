@@ -757,6 +757,297 @@ select {
   white-space: nowrap;
 }
 
+.trace-code-cell {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.video-kind-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 2px 7px;
+  border: 1px solid rgba(158, 232, 255, 0.26);
+  border-radius: 999px;
+  color: #dff8ff;
+  background: rgba(53, 201, 255, 0.12);
+  font-size: 11px;
+  font-weight: 950;
+  vertical-align: middle;
+}
+
+.video-jump-button {
+  min-height: 26px;
+  padding: 0 9px;
+  border: 1px solid rgba(158, 232, 255, 0.22);
+  border-radius: 8px;
+  color: #dff8ff;
+  background: rgba(53, 201, 255, 0.1);
+  font-size: 11px;
+  font-weight: 900;
+  cursor: pointer;
+}
+
+.video-jump-button:hover {
+  background: rgba(53, 201, 255, 0.2);
+}
+
+.video-records-panel {
+  display: grid;
+  gap: 14px;
+}
+
+.video-stats {
+  grid-template-columns: repeat(5, minmax(120px, 1fr));
+}
+
+.video-records-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.video-records-head h2,
+.video-records-head p {
+  margin: 0;
+}
+
+.video-records-head h2 {
+  color: #ffffff;
+  font-size: 18px;
+}
+
+.video-records-head p {
+  margin-top: 5px;
+  color: rgba(255, 255, 255, 0.56);
+  font-size: 12px;
+  font-weight: 850;
+}
+
+.video-records-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.video-search-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 38px;
+  padding: 0 11px;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  border-radius: 11px;
+  color: rgba(255, 255, 255, 0.62);
+  background: rgba(2, 3, 10, 0.34);
+}
+
+.video-search-field input {
+  width: 210px;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  color: #ffffff;
+  background: transparent;
+  font-size: 12px;
+}
+
+.video-search-field input::placeholder {
+  color: rgba(255, 255, 255, 0.4);
+}
+
+.video-records-filters select {
+  min-height: 38px;
+  padding: 0 10px;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  border-radius: 11px;
+  color: #ffffff;
+  background: rgba(2, 3, 10, 0.5);
+  font-size: 12px;
+  outline: none;
+}
+
+.video-records-filters select option {
+  color: #ffffff;
+  background: #101226;
+}
+
+.video-filter-reset {
+  min-height: 38px;
+  padding: 0 11px;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  border-radius: 11px;
+  color: rgba(255, 255, 255, 0.74);
+  background: rgba(255, 255, 255, 0.06);
+  font-size: 12px;
+  font-weight: 850;
+  cursor: pointer;
+}
+
+.video-table-card table {
+  min-width: 1080px;
+}
+
+.video-table-card td {
+  vertical-align: middle;
+}
+
+.video-table-card td:first-child {
+  display: table-cell;
+}
+
+.video-table-card td small {
+  display: block;
+  margin-top: 3px;
+  color: rgba(255, 255, 255, 0.48);
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.video-account-cell {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.video-thumb-link,
+.video-thumb-placeholder {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 86px;
+  height: 52px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  color: rgba(255, 255, 255, 0.56);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.video-thumb-link img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.video-play-hint {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  color: #ffffff;
+  background: rgba(4, 5, 14, 0.72);
+  font-size: 10px;
+  font-weight: 900;
+}
+
+.video-status-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 950;
+  white-space: nowrap;
+}
+
+.video-status-badge.ok {
+  border: 1px solid rgba(80, 230, 160, 0.28);
+  color: #a6ffd1;
+  background: rgba(80, 230, 160, 0.12);
+}
+
+.video-status-badge.bad {
+  border: 1px solid rgba(255, 110, 140, 0.3);
+  color: #ffc1cd;
+  background: rgba(255, 110, 140, 0.12);
+}
+
+.video-status-badge.warn {
+  border: 1px solid rgba(255, 198, 92, 0.32);
+  color: #ffe0a3;
+  background: rgba(255, 198, 92, 0.12);
+}
+
+.video-status-badge.info {
+  border: 1px solid rgba(158, 232, 255, 0.24);
+  color: #dff8ff;
+  background: rgba(53, 201, 255, 0.1);
+}
+
+.video-refunded-note {
+  color: #ffd6e1 !important;
+}
+
+.video-prompt-cell {
+  max-width: 260px;
+}
+
+.video-prompt-cell > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.video-prompt-cell small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.video-prompt-cell .video-error-text {
+  color: #ffb3c0;
+}
+
+.video-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.video-row-actions a,
+.video-row-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 0 9px;
+  border: 1px solid rgba(158, 232, 255, 0.2);
+  border-radius: 8px;
+  color: #dff8ff;
+  background: rgba(53, 201, 255, 0.1);
+  font-size: 11px;
+  font-weight: 900;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.video-row-actions button.danger {
+  border-color: rgba(255, 110, 140, 0.28);
+  color: #ffc1cd;
+  background: rgba(255, 110, 140, 0.1);
+}
+
+.video-row-actions button:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.video-empty-cell {
+  padding: 24px !important;
+  color: rgba(255, 255, 255, 0.68);
+  text-align: center;
+  font-weight: 850;
+}
+
 .trace-empty-state {
   padding: 22px;
   color: rgba(255, 255, 255, 0.72);
@@ -1623,6 +1914,10 @@ select {
     grid-template-columns: 1fr 1fr;
   }
 
+  .video-stats {
+    grid-template-columns: 1fr 1fr;
+  }
+
   .admin-live-item {
     grid-template-columns: 1fr 1fr;
   }
@@ -1653,6 +1948,19 @@ select {
   .admin-stats,
   .admin-create-code {
     grid-template-columns: 1fr;
+  }
+
+  .video-stats {
+    grid-template-columns: 1fr;
+  }
+
+  .video-records-filters,
+  .video-search-field {
+    width: 100%;
+  }
+
+  .video-search-field input {
+    width: 100%;
   }
 
   .api-tier-head,

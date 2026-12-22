@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Bell, ChevronDown, Download, FileClock, KeyRound, MessageSquareWarning, RefreshCcw, Search, Shield, Ticket, UserRound, WalletCards } from "lucide-react";
+import { Bell, ChevronDown, Clapperboard, Download, ExternalLink, FileClock, KeyRound, MessageSquareWarning, RefreshCcw, RotateCcw, Search, Shield, Ticket, UserRound, WalletCards } from "lucide-react";
 import "./admin.css";
 
 const apiBase = import.meta.env.VITE_API_BASE || "";
@@ -13,6 +13,12 @@ export function AdminApp() {
   const [overview, setOverview] = useState(null);
   const [users, setUsers] = useState([]);
   const [history, setHistory] = useState([]);
+  const [videoJobs, setVideoJobs] = useState([]);
+  const [videoTotal, setVideoTotal] = useState(0);
+  const [videoSearch, setVideoSearch] = useState("");
+  const [videoStatusFilter, setVideoStatusFilter] = useState("all");
+  const [videoAction, setVideoAction] = useState({});
+  const videoQueryRef = useRef({ search: "", status: "all" });
   const [codes, setCodes] = useState([]);
   const [logs, setLogs] = useState([]);
   const [reports, setReports] = useState([]);
@@ -55,8 +61,22 @@ export function AdminApp() {
   const [creditAdjustmentSaving, setCreditAdjustmentSaving] = useState(false);
 
   useEffect(() => {
+    videoQueryRef.current = { search: videoSearch, status: videoStatusFilter };
+  }, [videoSearch, videoStatusFilter]);
+
+  useEffect(() => {
     if (token) refreshAll(token);
   }, []);
+
+  useEffect(() => {
+    if (!token || tab !== "video") return undefined;
+    const filter = { search: videoSearch, status: videoStatusFilter };
+    videoQueryRef.current = filter;
+    const timer = window.setTimeout(() => {
+      loadVideoJobs(token, filter).catch((err) => setError(err.message));
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [token, tab, videoSearch, videoStatusFilter]);
 
   useEffect(() => {
     if (!token) return undefined;
@@ -134,10 +154,15 @@ export function AdminApp() {
     if (!options.silent) setLoading(true);
     setError("");
     try {
-      const [overviewData, usersData, historyData, codesData, requestsData, rechargeData, apiData, announcementData] = await Promise.all([
+      const videoParams = new URLSearchParams({ limit: "100" });
+      const videoFilter = videoQueryRef.current || {};
+      if (String(videoFilter.search || "").trim()) videoParams.set("search", String(videoFilter.search).trim());
+      if (videoFilter.status && videoFilter.status !== "all") videoParams.set("status", videoFilter.status);
+      const [overviewData, usersData, historyData, videoData, codesData, requestsData, rechargeData, apiData, announcementData] = await Promise.all([
         adminFetch("/api/admin/overview", {}, authToken),
         adminFetch("/api/admin/users", {}, authToken),
         adminFetch("/api/admin/history", {}, authToken),
+        adminFetch(`/api/admin/video-jobs?${videoParams.toString()}`, {}, authToken),
         adminFetch("/api/admin/redeem-codes", {}, authToken),
         adminFetch("/api/admin/generation-requests", {}, authToken),
         adminFetch("/api/admin/recharge-orders", {}, authToken),
@@ -147,6 +172,8 @@ export function AdminApp() {
       setOverview(overviewData.stats);
       setUsers(usersData.users || []);
       setHistory(historyData.history || []);
+      setVideoJobs(videoData.jobs || []);
+      setVideoTotal(Number(videoData.total ?? (videoData.jobs || []).length));
       setCodes(codesData.codes || []);
       setGenerationRequests(requestsData.requests || []);
       setRechargeOrders(rechargeData.orders || []);
@@ -209,6 +236,51 @@ export function AdminApp() {
       setError(err.message);
     } finally {
       setCreditTraceLoading(false);
+    }
+  }
+
+  async function loadVideoJobs(authToken = token, filter = videoQueryRef.current) {
+    if (!authToken) return;
+    const params = new URLSearchParams({ limit: "100" });
+    const search = String(filter?.search || "").trim();
+    if (search) params.set("search", search);
+    if (filter?.status && filter.status !== "all") params.set("status", filter.status);
+    const data = await adminFetch(`/api/admin/video-jobs?${params.toString()}`, {}, authToken);
+    setVideoJobs(data.jobs || []);
+    setVideoTotal(Number(data.total ?? (data.jobs || []).length));
+  }
+
+  function openVideoJob(jobId) {
+    const id = String(jobId || "").trim();
+    if (!id) return;
+    videoQueryRef.current = { search: id, status: "all" };
+    setVideoStatusFilter("all");
+    setVideoSearch(id);
+    setTab("video");
+  }
+
+  async function resolveVideoJob(job, action) {
+    if (!job?.id || videoAction[job.id]) return;
+    if (action === "refund" && !window.confirm(`确定为该视频任务退回 ${Number(job.creditCost || 0)} 积分？`)) return;
+    setError("");
+    setVideoAction((current) => ({ ...current, [job.id]: action }));
+    try {
+      await adminFetch(`/api/admin/video-jobs/${encodeURIComponent(job.id)}/resolve`, {
+        method: "POST",
+        body: JSON.stringify({
+          action,
+          reason: action === "refund" ? "管理员后台核对后退款" : ""
+        })
+      });
+      await refreshAll(token, { silent: true });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setVideoAction((current) => {
+        const next = { ...current };
+        delete next[job.id];
+        return next;
+      });
     }
   }
 
@@ -510,6 +582,7 @@ export function AdminApp() {
         <button className={tab === "ledger" ? "active" : ""} onClick={() => setTab("ledger")}>账本校验</button>
         <button className={tab === "creditTrace" ? "active" : ""} onClick={() => setTab("creditTrace")}>积分追溯</button>
         <button className={tab === "history" ? "active" : ""} onClick={() => setTab("history")}>生成记录</button>
+        <button className={tab === "video" ? "active" : ""} onClick={() => setTab("video")}>视频记录</button>
         <button className={tab === "api" ? "active" : ""} onClick={() => setTab("api")}>API 工作室</button>
         <button className={tab === "announcement" ? "active" : ""} onClick={() => setTab("announcement")}>公告管理</button>
         <button className={tab === "recharge" ? "active" : ""} onClick={() => setTab("recharge")}>充值订单</button>
@@ -544,6 +617,10 @@ export function AdminApp() {
               <Stat label="历史图片" value={overview?.images || 0} />
               <Stat label="今日任务" value={overview?.todayJobs || 0} />
               <Stat label="今日图片" value={overview?.todayImages || 0} />
+              <Stat label="历史视频" value={overview?.videoJobs || 0} />
+              <Stat label="今日视频" value={overview?.todayVideoJobs || 0} />
+              <Stat label="进行中视频" value={overview?.activeVideoJobs || 0} />
+              <Stat label="待处理视频" value={overview?.attentionVideoJobs || 0} />
               <Stat label="兑换码" value={overview?.redeemCodes || 0} />
               <Stat label="未使用兑换码" value={overview?.unusedRedeemCodes || 0} />
             </div>
@@ -561,15 +638,17 @@ export function AdminApp() {
           <div className="admin-table-card">
             <table>
               <thead>
-                <tr><th>账号</th><th>积分</th><th>生成任务数</th><th>生成图片数</th><th>消耗积分</th><th>兑换次数</th><th>注册时间</th></tr>
+                <tr><th>账号</th><th>积分</th><th>生图任务</th><th>生成图片</th><th>视频任务</th><th>视频成片</th><th>累计消耗</th><th>兑换次数</th><th>注册时间</th></tr>
               </thead>
               <tbody>
                 {users.map((user) => (
                   <tr key={user.account}>
                     <td><UserRound size={14} />{user.account}</td>
                     <td>{user.credits}</td>
-                    <td>{user.generationTaskCount ?? user.generateCount}</td>
+                    <td>{user.imageTaskCount ?? user.jobCount ?? 0}</td>
                     <td>{user.imageCount || 0}</td>
+                    <td>{user.videoTaskCount || 0}</td>
+                    <td>{user.videoSucceededCount || 0}</td>
                     <td>{user.spentCredits}</td>
                     <td>{user.redeemCount}</td>
                     <td>{formatDate(user.createdAt)}</td>
@@ -760,10 +839,22 @@ export function AdminApp() {
                       {(creditTrace.creditLogs || []).map((item) => (
                         <tr key={item.id}>
                           <td>{formatDate(item.createdAt)}</td>
-                          <td>{creditLogTypeLabel(item.type)}</td>
+                          <td>
+                            {creditLogTypeLabel(item.type)}
+                            {item.isVideo ? <span className="video-kind-badge">视频</span> : null}
+                          </td>
                           <td className={item.type === "generate" ? "trace-cost" : "trace-income"}>{creditLogDelta(item)}</td>
-                          <td>{item.code || "-"}</td>
-                          <td>{[item.model, item.quality].filter(Boolean).join(" / ") || "-"}</td>
+                          <td>
+                            <div className="trace-code-cell">
+                              <span>{item.code || "-"}</span>
+                              {item.videoJobId ? (
+                                <button type="button" className="video-jump-button" onClick={() => openVideoJob(item.videoJobId)}>
+                                  查看视频任务
+                                </button>
+                              ) : null}
+                            </div>
+                          </td>
+                          <td>{[item.model, item.isVideo ? "视频" : item.quality].filter(Boolean).join(" / ") || "-"}</td>
                           <td className="trace-prompt-cell" title={item.prompt || ""}>{item.prompt || "-"}</td>
                         </tr>
                       ))}
@@ -888,6 +979,126 @@ export function AdminApp() {
               ))}
             </div>
             {hoverPreview?.url && <HoverImagePreview preview={hoverPreview} />}
+          </>
+        )}
+
+        {tab === "video" && (
+          <>
+            <div className="admin-stats video-stats">
+              <Stat label="视频任务" value={overview?.videoJobs || 0} />
+              <Stat label="今日视频" value={overview?.todayVideoJobs || 0} />
+              <Stat label="进行中" value={overview?.activeVideoJobs || 0} />
+              <Stat label="待核对" value={overview?.attentionVideoJobs || 0} />
+              <Stat label="已生成成片" value={overview?.succeededVideoJobs || 0} />
+            </div>
+            <section className="video-records-panel">
+              <div className="video-records-head">
+                <div>
+                  <h2>视频生成记录</h2>
+                  <p>成片、扣费与异常核对都在这里。当前显示 {videoJobs.length} / {videoTotal} 条。</p>
+                </div>
+                <div className="video-records-filters">
+                  <label className="video-search-field">
+                    <Search size={15} />
+                    <input
+                      type="search"
+                      value={videoSearch}
+                      onChange={(event) => setVideoSearch(event.target.value)}
+                      placeholder="账号 / 任务ID / 提示词 / 模型"
+                    />
+                  </label>
+                  <select
+                    value={videoStatusFilter}
+                    onChange={(event) => setVideoStatusFilter(event.target.value)}
+                    aria-label="按视频状态筛选"
+                  >
+                    <option value="all">全部状态</option>
+                    <option value="active">进行中</option>
+                    <option value="attention">待核对</option>
+                    <option value="succeeded">已完成</option>
+                    <option value="failed">失败</option>
+                  </select>
+                  {(videoSearch || videoStatusFilter !== "all") && (
+                    <button
+                      type="button"
+                      className="video-filter-reset"
+                      onClick={() => {
+                        setVideoSearch("");
+                        setVideoStatusFilter("all");
+                      }}
+                    >
+                      清空筛选
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="admin-table-card video-table-card">
+                <table>
+                  <thead>
+                    <tr><th>成片</th><th>账号</th><th>模型 / 规格</th><th>状态</th><th>积分</th><th>创建时间</th><th>提示词 / 任务</th><th>操作</th></tr>
+                  </thead>
+                  <tbody>
+                    {videoJobs.map((job) => (
+                      <tr key={job.id}>
+                        <td>
+                          {job.videoUrl ? (
+                            <a className="video-thumb-link" href={job.videoUrl} target="_blank" rel="noreferrer" title="打开成片">
+                              {job.posterUrl || job.frameUrl ? (
+                                <img src={job.posterUrl || job.frameUrl} alt="视频封面" loading="lazy" />
+                              ) : (
+                                <span className="video-thumb-placeholder"><Clapperboard size={18} /></span>
+                              )}
+                              <span className="video-play-hint">预览</span>
+                            </a>
+                          ) : (
+                            <span className="video-thumb-placeholder"><Clapperboard size={18} /></span>
+                          )}
+                        </td>
+                        <td className="video-account-cell">{job.account}</td>
+                        <td>
+                          <strong>{videoModelLabel(job.model)}</strong>
+                          <small>{[job.resolution, `${job.duration || 0}秒`].filter(Boolean).join(" · ")}</small>
+                        </td>
+                        <td>
+                          <span className={`video-status-badge ${videoStatusTone(job.status)}`}>{videoStatusLabel(job.status)}</span>
+                          {job.refunded ? <small className="video-refunded-note">已退款</small> : null}
+                        </td>
+                        <td>
+                          {Number(job.creditCost || 0)}
+                          <small>{job.refunded ? "已退回" : job.status === "succeeded" ? "已扣费" : "预扣"}</small>
+                        </td>
+                        <td>{formatDate(job.createdAt)}</td>
+                        <td className="video-prompt-cell">
+                          <span title={job.prompt || ""}>{job.prompt || "-"}</span>
+                          <small title={job.id}>{job.id}</small>
+                          {job.error ? <small className="video-error-text" title={job.error}>{job.error}</small> : null}
+                        </td>
+                        <td>
+                          <div className="video-row-actions">
+                            {job.videoUrl ? (
+                              <a href={job.videoUrl} target="_blank" rel="noreferrer"><ExternalLink size={13} />看成片</a>
+                            ) : null}
+                            {["needs_attention", "uncertain"].includes(job.status) ? (
+                              <>
+                                <button type="button" onClick={() => resolveVideoJob(job, "sync")} disabled={Boolean(videoAction[job.id])}>
+                                  <RotateCcw size={13} />{videoAction[job.id] === "sync" ? "核对中" : "核对"}
+                                </button>
+                                <button type="button" className="danger" onClick={() => resolveVideoJob(job, "refund")} disabled={Boolean(videoAction[job.id])}>
+                                  {videoAction[job.id] === "refund" ? "退款中" : "退款"}
+                                </button>
+                              </>
+                            ) : null}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                    {!videoJobs.length && (
+                      <tr><td colSpan="8" className="video-empty-cell">没有符合条件的视频记录。</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
           </>
         )}
 
@@ -1648,6 +1859,7 @@ function tabTitle(tab) {
     ledger: "账本校验",
     creditTrace: "积分追溯",
     history: "生成记录",
+    video: "视频记录",
     api: "API 工作室",
     announcement: "公告管理",
     recharge: "充值订单",
@@ -1674,6 +1886,36 @@ function creditLogDelta(item) {
   if (item.type === "generate") return `-${Number(item.cost || 0)}`;
   const value = Number(item.credits || 0);
   return value > 0 ? `+${value}` : String(value || 0);
+}
+
+function videoModelLabel(model) {
+  const map = {
+    fast: "Seedance 2.0 Fast",
+    mini: "Seedance 2.0 Mini"
+  };
+  return map[model] || model || "未知模型";
+}
+
+function videoStatusLabel(status) {
+  const map = {
+    reserved: "已预留积分",
+    submitting: "提交中",
+    queued: "排队中",
+    running: "生成中",
+    saving: "保存成片",
+    succeeded: "已完成",
+    failed: "失败",
+    needs_attention: "待核对",
+    uncertain: "待核对"
+  };
+  return map[status] || status || "-";
+}
+
+function videoStatusTone(status) {
+  if (status === "succeeded") return "ok";
+  if (status === "failed") return "bad";
+  if (status === "needs_attention" || status === "uncertain") return "warn";
+  return "info";
 }
 
 function rechargeStatusLabel(status) {

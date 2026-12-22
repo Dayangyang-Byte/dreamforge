@@ -1,4 +1,4 @@
-import { getDatabase } from "./db.js";
+import { getChinaDayRange, getDatabase } from "./db.js";
 
 export const VIDEO_ACTIVE_STATUSES = [
   "reserved",
@@ -126,14 +126,45 @@ export function listVideoJobs(account, limit = 12) {
     .map(toPublicStatusRow);
 }
 
-export function listAdminVideoJobs({ status = "", limit = 30 } = {}) {
-  const safeLimit = Math.min(Math.max(Math.trunc(Number(limit) || 30), 1), 100);
+function buildAdminVideoJobFilter({ status = "", search = "" } = {}) {
+  const clauses = [];
+  const params = [];
   const safeStatus = String(status || "").trim();
-  const rows = safeStatus
-    ? getDatabase()
-        .prepare("SELECT * FROM video_jobs WHERE status = ? ORDER BY created_at DESC LIMIT ?")
-        .all(safeStatus, safeLimit)
-    : getDatabase().prepare("SELECT * FROM video_jobs ORDER BY created_at DESC LIMIT ?").all(safeLimit);
+  if (safeStatus) {
+    if (safeStatus === "active") {
+      clauses.push(`status IN (${IN_FLIGHT_SQL})`);
+    } else if (safeStatus === "attention") {
+      clauses.push("status IN ('needs_attention', 'uncertain')");
+    } else {
+      clauses.push("status = ?");
+      params.push(safeStatus);
+    }
+  }
+  const term = String(search || "").trim();
+  if (term) {
+    const like = `%${term}%`;
+    clauses.push("(account LIKE ? OR id LIKE ? OR prompt LIKE ? OR model LIKE ? OR upstream_task_id LIKE ?)");
+    params.push(like, like, like, like, like);
+  }
+  return {
+    where: clauses.length ? `WHERE ${clauses.join(" AND ")}` : "",
+    params
+  };
+}
+
+export function countAdminVideoJobs(filter = {}) {
+  const { where, params } = buildAdminVideoJobFilter(filter);
+  const row = getDatabase().prepare(`SELECT COUNT(*) AS count FROM video_jobs ${where}`).get(...params);
+  return Number(row?.count || 0);
+}
+
+export function listAdminVideoJobs({ status = "", limit = 30, offset = 0, search = "" } = {}) {
+  const safeLimit = Math.min(Math.max(Math.trunc(Number(limit) || 30), 1), 100);
+  const safeOffset = Math.max(Math.trunc(Number(offset) || 0), 0);
+  const { where, params } = buildAdminVideoJobFilter({ status, search });
+  const rows = getDatabase()
+    .prepare(`SELECT * FROM video_jobs ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`)
+    .all(...params, safeLimit, safeOffset);
   return rows.map((row) => ({
     ...toPublicStatusRow(row),
     idempotencyKey: row.idempotency_key,
@@ -146,6 +177,54 @@ export function listAdminVideoJobs({ status = "", limit = 30 } = {}) {
     nextPollAt: row.next_poll_at || "",
     refundedAt: row.refunded_at || ""
   }));
+}
+
+export function getVideoStats() {
+  const database = getDatabase();
+  const { startUtc, endUtc } = getChinaDayRange();
+  const totals = database
+    .prepare(
+      `SELECT
+        COUNT(*) AS jobs,
+        COALESCE(SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), 0) AS succeeded,
+        COALESCE(SUM(CASE WHEN status IN (${IN_FLIGHT_SQL}) THEN 1 ELSE 0 END), 0) AS active,
+        COALESCE(SUM(CASE WHEN status IN ('needs_attention', 'uncertain') THEN 1 ELSE 0 END), 0) AS attention
+       FROM video_jobs`
+    )
+    .get();
+  const today = database
+    .prepare("SELECT COUNT(*) AS count FROM video_jobs WHERE created_at >= ? AND created_at < ?")
+    .get(startUtc, endUtc);
+  return {
+    jobs: Number(totals.jobs || 0),
+    todayJobs: Number(today.count || 0),
+    active: Number(totals.active || 0),
+    attention: Number(totals.attention || 0),
+    succeeded: Number(totals.succeeded || 0),
+    todayStartUtc: startUtc,
+    todayEndUtc: endUtc
+  };
+}
+
+export function getUserVideoStats() {
+  const rows = getDatabase()
+    .prepare(
+      `SELECT
+        account,
+        COUNT(*) AS job_count,
+        COALESCE(SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), 0) AS succeeded_count
+       FROM video_jobs
+       GROUP BY account`
+    )
+    .all();
+  const stats = {};
+  for (const row of rows) {
+    stats[row.account] = {
+      videoTaskCount: Number(row.job_count || 0),
+      videoSucceededCount: Number(row.succeeded_count || 0)
+    };
+  }
+  return stats;
 }
 
 export function getVideoJobsForPolling(nowIso = new Date().toISOString()) {
