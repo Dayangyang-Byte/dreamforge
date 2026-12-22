@@ -53,6 +53,9 @@ import {
   upsertUser
 } from "./db.js";
 import {
+  countAdminVideoJobs,
+  getVideoStats,
+  getUserVideoStats,
   initVideoTables,
   listAdminVideoJobs
 } from "./video-db.js";
@@ -277,8 +280,16 @@ app.post("/api/video/jobs", async (req, res) => {
 app.get("/api/admin/video-jobs", async (req, res) => {
   try {
     requireAdmin(req);
-    const jobs = listAdminVideoJobs({ status: req.query.status || "", limit: req.query.limit || 30 });
-    res.json({ jobs });
+    const filter = {
+      status: req.query.status || "",
+      search: req.query.search || ""
+    };
+    const jobs = listAdminVideoJobs({
+      ...filter,
+      limit: req.query.limit || 30,
+      offset: req.query.offset || 0
+    });
+    res.json({ jobs, total: countAdminVideoJobs(filter) });
   } catch (error) {
     res.status(401).json({ error: error.message || "Unauthorized" });
   }
@@ -598,6 +609,7 @@ app.get("/api/admin/overview", async (req, res) => {
     const users = await loadUsers();
     const redeemStore = await loadRedeemCodes();
     const imageStats = getImageStats();
+    const videoStats = getVideoStats();
     const ledgerAudit = getCreditLedgerAudit();
     const accounts = Object.values(users.accounts || {});
     res.json({
@@ -608,6 +620,11 @@ app.get("/api/admin/overview", async (req, res) => {
         jobs: imageStats.jobs,
         todayImages: imageStats.todayImages,
         todayJobs: imageStats.todayJobs,
+        videoJobs: videoStats.jobs,
+        todayVideoJobs: videoStats.todayJobs,
+        activeVideoJobs: videoStats.active,
+        attentionVideoJobs: videoStats.attention,
+        succeededVideoJobs: videoStats.succeeded,
         todayStartUtc: imageStats.todayStartUtc,
         todayEndUtc: imageStats.todayEndUtc,
         redeemCodes: Object.keys(redeemStore.codes || {}).length,
@@ -625,10 +642,12 @@ app.get("/api/admin/users", async (req, res) => {
     requireAdmin(req);
     const users = await loadUsers();
     const generationStats = getUserGenerationStats();
+    const videoStats = getUserVideoStats();
     const list = Object.values(users.accounts || {})
       .map((user) => {
         const logs = user.creditLogs || [];
         const stats = generationStats[user.account] || {};
+        const videoStatsForUser = videoStats[user.account] || {};
         const generateCount = logs.filter((item) => item.type === "generate").length;
         return {
           account: user.account,
@@ -637,8 +656,11 @@ app.get("/api/admin/users", async (req, res) => {
           updatedAt: user.updatedAt,
           generateCount,
           generationTaskCount: generateCount,
+          imageTaskCount: Number(stats.jobCount || 0),
           imageCount: Number(stats.imageCount || 0),
           jobCount: Number(stats.jobCount || 0),
+          videoTaskCount: Number(videoStatsForUser.videoTaskCount || 0),
+          videoSucceededCount: Number(videoStatsForUser.videoSucceededCount || 0),
           redeemCount: logs.filter((item) => item.type === "redeem").length,
           spentCredits: logs
             .filter((item) => item.type === "generate")

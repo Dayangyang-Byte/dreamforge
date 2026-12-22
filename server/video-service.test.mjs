@@ -4,10 +4,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
-import { getDatabase, initDatabase } from "./db.js";
+import { getDatabase, getUserCreditTrace, initDatabase } from "./db.js";
 import {
+  countAdminVideoJobs,
+  getVideoStats,
   getVideoJobById,
+  getUserVideoStats,
   initVideoTables,
+  listAdminVideoJobs,
   markVideoJobUncertain
 } from "./video-db.js";
 import { createVideoService, VideoServiceError } from "./video-service.js";
@@ -337,4 +341,43 @@ test("download redirects to a private host are blocked", async () => {
   assert.equal(saving.download_attempts, 1);
   assert.equal(calls.some((call) => call.url.includes("127.0.0.1")), false);
   assert.equal(creditsOf(), 75);
+});
+
+test("admin video stats, filters and credit trace link to the video task", async () => {
+  const { service, account } = setup();
+  service.__fetchHandler = async () => jsonResponse({ id: "task-admin", status: "queued" });
+
+  const created = await service.createJob(createInput({ idempotencyKey: "idem-admin-0001" }));
+  let stats = getVideoStats();
+  assert.equal(stats.jobs, 1);
+  assert.equal(stats.todayJobs, 1);
+  assert.equal(stats.active, 1);
+  assert.equal(stats.attention, 0);
+  assert.equal(stats.succeeded, 0);
+  assert.deepEqual(getUserVideoStats()[account], { videoTaskCount: 1, videoSucceededCount: 0 });
+
+  markVideoJobUncertain(created.job.id, { code: "poll_timeout", message: "任务结果待核对，预扣积分暂时保留" });
+  stats = getVideoStats();
+  assert.equal(stats.active, 0);
+  assert.equal(stats.attention, 1);
+
+  assert.equal(listAdminVideoJobs({ status: "attention" }).length, 1);
+  assert.equal(listAdminVideoJobs({ search: created.job.id }).length, 1);
+  assert.equal(listAdminVideoJobs({ search: "no-such-video" }).length, 0);
+  assert.equal(countAdminVideoJobs({ status: "attention" }), 1);
+  assert.equal(countAdminVideoJobs({ search: "no-such-video" }), 0);
+
+  let trace = getUserCreditTrace(account);
+  let charge = trace.creditLogs.find((item) => item.type === "generate");
+  assert.equal(charge.isVideo, true);
+  assert.equal(charge.videoJobId, created.job.id);
+
+  await service.adminRefundJob(created.job.id, "管理员核对后退款");
+  stats = getVideoStats();
+  assert.equal(stats.attention, 0);
+  assert.equal(stats.active, 0);
+  trace = getUserCreditTrace(account);
+  const refund = trace.creditLogs.find((item) => item.type === "refund");
+  assert.equal(refund.isVideo, true);
+  assert.equal(refund.videoJobId, created.job.id);
 });
