@@ -149,7 +149,7 @@ function validateGptImageApiRouting() {
 }
 
 app.use(cors());
-app.use(express.json({ limit: "32mb" }));
+app.use(express.json({ limit: "200mb" }));
 
 app.use("/api", (req, res, next) => {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
@@ -205,6 +205,10 @@ app.use(
   "/video-media/videos",
   express.static(videoService.directories.videosDir, { maxAge: "30d", immutable: true })
 );
+app.use(
+  "/video-media/inputs",
+  express.static(videoService.directories.inputsDir, { maxAge: "30d", immutable: true })
+);
 
 app.get("/api/video/config", (_req, res) => {
   res.setHeader("Cache-Control", "no-store");
@@ -254,6 +258,8 @@ app.post("/api/video/jobs", async (req, res) => {
       modelId: req.body?.modelId,
       duration: req.body?.duration,
       prompt,
+      images: req.body?.images,
+      referenceVideos: req.body?.videos,
       frameDataUrl: req.body?.frameDataUrl,
       idempotencyKey,
       ip: getClientIp(req)

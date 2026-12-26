@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import sharp from "sharp";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { execFileSync } from "node:child_process";
 import {
   attachVideoTask,
   createVideoJobWithHold,
@@ -18,6 +19,7 @@ import {
   markVideoSaving,
   markVideoSucceeded,
   markVideoSubmitting,
+  settleVideoJobUsage,
   forceVideoJobRefund,
   updateVideoJobPoll,
   videoRowToPublic
@@ -59,10 +61,20 @@ export function buildVideoConfig(env = process.env) {
     },
     creditPerSecond: positiveNumber(env.VIDEO_CREDIT_PER_SECOND, 5),
     creditCnyRate: positiveNumber(env.VIDEO_CREDIT_CNY_RATE, 0.1),
+    videoMarkupRate: positiveNumber(env.VIDEO_MARKUP_RATE, 0.2),
+    videoEstimateBufferRate: positiveNumber(env.VIDEO_ESTIMATE_BUFFER_RATE, 0.05),
+    videoTokenPrices: {
+      fast: positiveNumber(env.VIDEO_TOKEN_PRICE_FAST, 0.00001665),
+      mini: positiveNumber(env.VIDEO_TOKEN_PRICE_MINI, 0.00001035)
+    },
     durations: [5, 10],
     resolution: "720p",
     maxPromptLength: 500,
     maxFrameBytes: Math.trunc(positiveNumber(env.VIDEO_MAX_FRAME_BYTES, 12 * 1024 * 1024)),
+    maxImages: Math.trunc(positiveNumber(env.VIDEO_MAX_IMAGES, 9)),
+    maxReferenceVideos: Math.trunc(positiveNumber(env.VIDEO_MAX_REFERENCE_VIDEOS, 3)),
+    maxReferenceVideoBytes: Math.trunc(positiveNumber(env.VIDEO_MAX_REFERENCE_VIDEO_BYTES, 100 * 1024 * 1024)),
+    inputsV2Enabled: env.VIDEO_INPUTS_V2 !== "0",
     maxVideoBytes: Math.trunc(positiveNumber(env.VIDEO_MAX_VIDEO_BYTES, 300 * 1024 * 1024)),
     pollIntervalMs: Math.trunc(positiveNumber(env.VIDEO_POLL_INTERVAL_MS, 5000)),
     pollTimeoutMs: Math.trunc(positiveNumber(env.VIDEO_POLL_TIMEOUT_MS, 30 * 60 * 1000)),
@@ -87,10 +99,48 @@ export function publicVideoConfig(config) {
     resolution: config.resolution,
     creditPerSecond: config.creditPerSecond,
     creditCnyRate: config.creditCnyRate,
+    videoMarkupRate: config.videoMarkupRate,
+    videoEstimateBufferRate: config.videoEstimateBufferRate,
+    videoTokenPrices: config.videoTokenPrices,
     maxPromptLength: config.maxPromptLength,
     maxFrameBytes: config.maxFrameBytes,
+    maxImages: config.maxImages,
+    maxReferenceVideos: config.maxReferenceVideos,
+    maxReferenceVideoBytes: config.maxReferenceVideoBytes,
+    inputsV2Enabled: config.inputsV2Enabled,
     refundPolicy: "提交时预扣积分，生成失败全额退回"
   };
+}
+
+export function estimateVideoPricing(config, { modelId = "fast", duration = 5, referenceDurationSec = 0 } = {}) {
+  const unitPrice = Number(config.videoTokenPrices?.[modelId] || 0);
+  const seconds = Math.max(0, Number(duration) || 0) + Math.max(0, Number(referenceDurationSec) || 0);
+  const estimatedTokens = Math.ceil((seconds * 1280 * 720 * 24) / 1024);
+  const estimatedCredits = Math.ceil(
+    (estimatedTokens * (1 + Number(config.videoEstimateBufferRate || 0)) * unitPrice * (1 + Number(config.videoMarkupRate || 0))) /
+      Number(config.creditCnyRate || 0.1)
+  );
+  return {
+    modelId,
+    unitPrice,
+    markupRate: config.videoMarkupRate,
+    estimateBufferRate: config.videoEstimateBufferRate,
+    estimatedTokens,
+    estimatedCredits
+  };
+}
+
+export function calculateVideoCreditsFromUsage(config, modelId, usageTokens) {
+  const unitPrice = Number(config.videoTokenPrices?.[modelId] || 0);
+  return Math.ceil(
+    (Number(usageTokens || 0) * unitPrice * (1 + Number(config.videoMarkupRate || 0))) / Number(config.creditCnyRate || 0.1)
+  );
+}
+
+export function extractVideoUsageTokens(payload) {
+  const value = payload?.usage?.completion_tokens ?? payload?.usage?.total_tokens ?? payload?.data?.usage?.completion_tokens ?? payload?.data?.usage?.total_tokens;
+  const tokens = Number(value);
+  return Number.isFinite(tokens) && tokens > 0 ? Math.trunc(tokens) : null;
 }
 
 function normalizeIdempotencyKey(value) {
@@ -119,6 +169,10 @@ function extractTaskId(payload) {
 
 function extractStatus(payload) {
   return String(payload?.status || payload?.data?.status || payload?.task?.status || "").trim().toLowerCase();
+}
+
+function extractBillingStatus(payload) {
+  return String(payload?.billing_status || payload?.data?.billing_status || payload?.task?.billing_status || "").trim().toLowerCase();
 }
 
 function extractVideoUrl(payload) {
@@ -195,9 +249,11 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
   const framesDir = path.join(videoRoot, "frames");
   const videosDir = path.join(videoRoot, "videos");
   const tempDir = path.join(videoRoot, "temp");
+  const inputsDir = path.join(videoRoot, "inputs");
   fs.mkdirSync(framesDir, { recursive: true });
   fs.mkdirSync(videosDir, { recursive: true });
   fs.mkdirSync(tempDir, { recursive: true });
+  fs.mkdirSync(inputsDir, { recursive: true });
 
   let pollTimer = null;
   let polling = false;
@@ -212,22 +268,22 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
     };
   }
 
-  async function normalizeFrame(dataUrl) {
+  async function normalizeFrame(dataUrl, label = "首帧") {
     const raw = String(dataUrl || "").trim();
     const match = raw.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/);
-    if (!match) throw new VideoServiceError(400, "请上传 JPG、PNG 或 WebP 格式的首帧图片", "INVALID_FRAME");
+    if (!match) throw new VideoServiceError(400, `请上传 JPG、PNG 或 WebP 格式的${label}图片`, "INVALID_FRAME");
     const base64 = match[2];
     if (!base64 || base64.length > Math.ceil((config.maxFrameBytes * 4) / 3) + 16) {
-      throw new VideoServiceError(400, "首帧图片过大，请压缩后重试", "FRAME_TOO_LARGE");
+      throw new VideoServiceError(400, `${label}图片过大，请压缩后重试`, "FRAME_TOO_LARGE");
     }
     let buffer;
     try {
       buffer = Buffer.from(base64, "base64");
     } catch {
-      throw new VideoServiceError(400, "首帧图片无法解析", "INVALID_FRAME");
+      throw new VideoServiceError(400, `${label}图片无法解析`, "INVALID_FRAME");
     }
     if (!buffer.length || buffer.length > config.maxFrameBytes) {
-      throw new VideoServiceError(400, "首帧图片过大，请压缩后重试", "FRAME_TOO_LARGE");
+      throw new VideoServiceError(400, `${label}图片过大，请压缩后重试`, "FRAME_TOO_LARGE");
     }
     try {
       const meta = await sharp(buffer, { failOn: "error", limitInputPixels: 4096 * 4096 }).metadata();
@@ -251,8 +307,54 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
         dataUrl: `data:image/jpeg;base64,${normalized.data.toString("base64")}`
       };
     } catch {
-      throw new VideoServiceError(400, "首帧图片无法解析或比例不支持，请更换图片后重试", "INVALID_FRAME");
+      throw new VideoServiceError(400, `${label}图片无法解析或比例不支持，请更换图片后重试`, "INVALID_FRAME");
     }
+  }
+
+  function normalizeImageRole(value) {
+    return value === "first_frame" || value === "last_frame" || value === "reference_image" ? value : null;
+  }
+
+  function collectImageInputs(images, frameDataUrl) {
+    if (Array.isArray(images) && images.length) {
+      return images.map((item) => {
+        const role = normalizeImageRole(item?.role);
+        if (!role) throw new VideoServiceError(400, "图片用途不正确", "INVALID_IMAGE_ROLE");
+        return { role, dataUrl: item?.dataUrl || "" };
+      });
+    }
+    if (frameDataUrl) return [{ role: "first_frame", dataUrl: frameDataUrl }];
+    return [];
+  }
+
+  function probeVideoDurationSec(buffer) {
+    let probePath = "";
+    try {
+      probePath = path.join(tempDir, `probe-${crypto.randomUUID()}.mp4`);
+      fs.writeFileSync(probePath, buffer);
+      const output = execFileSync(
+        "ffprobe",
+        ["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", probePath],
+        { encoding: "utf8", timeout: 5000 }
+      );
+      const seconds = Number(String(output).trim());
+      return Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1000) / 1000 : 0;
+    } catch {
+      return 0;
+    } finally {
+      try { if (probePath) fs.rmSync(probePath, { force: true }); } catch { /* ignore */ }
+    }
+  }
+
+  async function normalizeReferenceVideo(dataUrl) {
+    const raw = String(dataUrl || "").trim();
+    const match = raw.match(/^data:video\/(mp4|webm|quicktime);base64,([A-Za-z0-9+/]+={0,2})$/i);
+    if (!match) throw new VideoServiceError(400, "请上传 MP4、WebM 或 MOV 格式的参考视频", "INVALID_REFERENCE_VIDEO");
+    const buffer = Buffer.from(match[2], "base64");
+    if (!buffer.length || buffer.length > config.maxReferenceVideoBytes) {
+      throw new VideoServiceError(400, "参考视频过大，请压缩后重试", "REFERENCE_VIDEO_TOO_LARGE");
+    }
+    return { buffer, bytes: buffer.length, dataUrl: raw, durationSec: probeVideoDurationSec(buffer) };
   }
 
   async function removeFileQuietly(filePath) {
@@ -263,24 +365,42 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
     }
   }
 
-  async function upstreamCreate(job, frameDataUrl) {
+  async function upstreamCreate(job, inputs) {
     const model = Object.values(config.models).find((item) => item.id === job.model);
     if (!model) throw new Error("Unknown video model");
-    const body = {
-      model: model.upstreamModel,
-      content: [
-        { type: "text", text: job.prompt },
-        { type: "image_url", image_url: { url: frameDataUrl } }
-      ],
-      duration: Number(job.duration),
-      resolution: config.resolution,
-      ratio: "adaptive",
-      watermark: false,
-      generate_audio: false
-    };
+    const firstFrame = inputs.find((item) => item.role === "first_frame");
+    const body = config.inputsV2Enabled
+      ? {
+          model: model.upstreamModel,
+          prompt: job.prompt,
+          duration: Number(job.duration),
+          resolution: config.resolution,
+          aspect_ratio: "adaptive",
+          images: inputs.filter((item) => item.kind === "image").map((item) => ({ url: item.dataUrl, role: item.role })),
+          ...(inputs.some((item) => item.kind === "video")
+            ? { videos: inputs.filter((item) => item.kind === "video").map((item) => ({ url: item.dataUrl, role: "reference_video" })) }
+            : {}),
+          watermark: false,
+          generate_audio: false
+        }
+      : {
+          model: model.upstreamModel,
+          content: [
+            { type: "text", text: job.prompt },
+            { type: "image_url", image_url: { url: firstFrame?.dataUrl } }
+          ],
+          duration: Number(job.duration),
+          resolution: config.resolution,
+          ratio: "adaptive",
+          watermark: false,
+          generate_audio: false
+        };
     let response;
     try {
-      response = await fetchImpl(`${config.apiBaseUrl}/contents/generations/tasks`, {
+      const createUrl = config.inputsV2Enabled
+        ? `${config.apiBaseUrl}/v1/videos`
+        : `${config.apiBaseUrl}/contents/generations/tasks`;
+      response = await fetchImpl(createUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -366,7 +486,7 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
     return getVideoJobById(job.id);
   }
 
-  async function createJob({ account, modelId, duration, prompt, frameDataUrl, idempotencyKey, ip = "" } = {}) {
+  async function createJob({ account, modelId, duration, prompt, images, referenceVideos, frameDataUrl, idempotencyKey, ip = "" } = {}) {
     if (!config.enabled) {
       throw new VideoServiceError(503, "视频生成服务暂未开放", "VIDEO_DISABLED");
     }
@@ -383,7 +503,31 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
       throw new VideoServiceError(400, `画面描述最多 ${config.maxPromptLength} 字`, "PROMPT_TOO_LONG");
     }
     const key = normalizeIdempotencyKey(idempotencyKey);
-    const normalizedFrame = await normalizeFrame(frameDataUrl);
+    const rawImageInputs = collectImageInputs(images, frameDataUrl);
+    if (!rawImageInputs.length) throw new VideoServiceError(400, "请上传首帧图片", "FRAME_REQUIRED");
+    if (rawImageInputs.length > config.maxImages) {
+      throw new VideoServiceError(400, `参考图最多 ${config.maxImages} 张`, "TOO_MANY_IMAGES");
+    }
+    if (rawImageInputs.filter((item) => item.role === "first_frame").length !== 1) {
+      throw new VideoServiceError(400, "请上传且只上传一张首帧图", "INVALID_FRAME");
+    }
+    if (rawImageInputs.filter((item) => item.role === "last_frame").length > 1) {
+      throw new VideoServiceError(400, "尾帧图只能上传一张", "INVALID_FRAME");
+    }
+    const normalizedImages = [];
+    for (const item of rawImageInputs) {
+      const label = item.role === "first_frame" ? "首帧" : item.role === "last_frame" ? "尾帧" : "参考图";
+      normalizedImages.push({ kind: "image", role: item.role, ...(await normalizeFrame(item.dataUrl, label)) });
+    }
+    const rawVideos = Array.isArray(referenceVideos) ? referenceVideos : [];
+    if (rawVideos.length > config.maxReferenceVideos) {
+      throw new VideoServiceError(400, `参考视频最多 ${config.maxReferenceVideos} 段`, "TOO_MANY_REFERENCE_VIDEOS");
+    }
+    const normalizedVideos = [];
+    for (const item of rawVideos) {
+      normalizedVideos.push({ kind: "video", role: "reference_video", ...(await normalizeReferenceVideo(item?.dataUrl ?? item)) });
+    }
+    const normalizedInputs = [...normalizedImages, ...normalizedVideos];
     const requestHash = crypto
       .createHash("sha256")
       .update(
@@ -391,7 +535,10 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
           model: model.id,
           duration: parsedDuration,
           prompt: cleanPrompt,
-          frame: crypto.createHash("sha256").update(normalizedFrame.buffer).digest("hex")
+          inputs: normalizedInputs.map((item) => ({
+            role: item.role,
+            hash: crypto.createHash("sha256").update(item.buffer).digest("hex")
+          }))
         })
       )
       .digest("hex");
@@ -405,10 +552,34 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
     }
 
     const id = `vid_${crypto.randomUUID().replace(/-/g, "")}`;
+    const firstFrame = normalizedImages.find((item) => item.role === "first_frame");
     const framePath = path.join(framesDir, `${id}.jpg`);
-    await fsp.writeFile(framePath, normalizedFrame.buffer);
+    await fsp.writeFile(framePath, firstFrame.buffer);
     const frameUrl = `/video-media/frames/${id}.jpg`;
-    const creditCost = config.creditPerSecond * parsedDuration;
+    const inputRecords = [];
+    const writtenFiles = [framePath];
+    for (let i = 0; i < normalizedImages.length; i += 1) {
+      const item = normalizedImages[i];
+      if (item.role === "first_frame") {
+        inputRecords.push({ type: "image", role: item.role, path: `frames/${id}.jpg`, url: frameUrl, width: item.width, height: item.height, bytes: item.buffer.length });
+        continue;
+      }
+      const filePath = path.join(inputsDir, `${id}_${i}.jpg`);
+      await fsp.writeFile(filePath, item.buffer);
+      writtenFiles.push(filePath);
+      inputRecords.push({ type: "image", role: item.role, path: `inputs/${id}_${i}.jpg`, url: `/video-media/inputs/${id}_${i}.jpg`, width: item.width, height: item.height, bytes: item.buffer.length });
+    }
+    for (let i = 0; i < normalizedVideos.length; i += 1) {
+      const item = normalizedVideos[i];
+      const filePath = path.join(inputsDir, `${id}_v${i}.mp4`);
+      await fsp.writeFile(filePath, item.buffer);
+      writtenFiles.push(filePath);
+      inputRecords.push({ type: "video", role: "reference_video", path: `inputs/${id}_v${i}.mp4`, url: `/video-media/inputs/${id}_v${i}.mp4`, bytes: item.bytes });
+    }
+    const referenceDurationSec = normalizedVideos.reduce((sum, item) => sum + (Number(item.durationSec) || 0), 0);
+    const pricing = estimateVideoPricing(config, { modelId: model.id, duration: parsedDuration, referenceDurationSec });
+    const creditCost = pricing.estimatedCredits;
+    const pricingJson = JSON.stringify(pricing);
 
     let hold;
     try {
@@ -424,13 +595,15 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
         prompt: cleanPrompt,
         framePath: `frames/${id}.jpg`,
         frameUrl,
-        frameWidth: normalizedFrame.width,
-        frameHeight: normalizedFrame.height,
+        frameWidth: firstFrame.width,
+        frameHeight: firstFrame.height,
+        inputsJson: JSON.stringify(inputRecords),
+        pricingJson,
         creditCost,
         ip
       });
     } catch (error) {
-      await removeFileQuietly(framePath);
+      for (const filePath of writtenFiles) await removeFileQuietly(filePath);
       if (error?.code === "INSUFFICIENT_CREDITS") throw new VideoServiceError(402, error.message, error.code);
       if (error?.code === "ACTIVE_VIDEO_JOB") {
         const wrapped = new VideoServiceError(409, error.message, error.code);
@@ -442,7 +615,7 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
     }
 
     if (hold.duplicate) {
-      await removeFileQuietly(framePath);
+      for (const filePath of writtenFiles) await removeFileQuietly(filePath);
       if (hold.job.request_hash !== requestHash) {
         throw new VideoServiceError(409, "请求标识已用于其他内容，请重新提交", "IDEMPOTENCY_CONFLICT");
       }
@@ -451,7 +624,7 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
 
     markVideoSubmitting(id);
     const job = getVideoJobById(id);
-    const finalJob = await upstreamCreate(job, normalizedFrame.dataUrl);
+    const finalJob = await upstreamCreate(job, normalizedInputs);
     return { job: finalJob, duplicate: false, credits: hold.credits };
   }
 
@@ -514,9 +687,15 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
       let response;
       let targetUrl = remoteUrl;
       for (let hop = 0; hop <= 5; hop += 1) {
+        const sameApiOrigin = (() => {
+          try { return new URL(targetUrl).origin === new URL(config.apiBaseUrl).origin; } catch { return false; }
+        })();
         response = await fetchImpl(targetUrl, {
           method: "GET",
           redirect: "manual",
+          headers: config.inputsV2Enabled && sameApiOrigin
+            ? { Authorization: `Bearer ${config.apiKey}` }
+            : undefined,
           signal: AbortSignal.timeout(config.downloadTimeoutMs)
         });
         if (![301, 302, 303, 307, 308].includes(response.status)) break;
@@ -560,6 +739,20 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
         posterUrl: job.frame_url,
         fileSize: bytes
       });
+      if (succeeded?.usage_tokens != null) {
+        const actualCredits = calculateVideoCreditsFromUsage(config, succeeded.model, succeeded.usage_tokens);
+        const pricingSnapshot = {
+          ...(succeeded.pricing || {}),
+          usageTokens: succeeded.usage_tokens,
+          actualCredits
+        };
+        const settled = settleVideoJobUsage(succeeded.id, {
+          usageTokens: succeeded.usage_tokens,
+          settledCredits: actualCredits,
+          pricingJson: JSON.stringify(pricingSnapshot)
+        });
+        return settled.job || succeeded;
+      }
       return succeeded;
     } catch (error) {
       await removeFileQuietly(tempFile);
@@ -603,7 +796,10 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
 
     let response;
     try {
-      response = await fetchImpl(`${config.apiBaseUrl}/contents/generations/tasks/${encodeURIComponent(job.upstream_task_id)}`, {
+      const pollUrl = config.inputsV2Enabled
+        ? `${config.apiBaseUrl}/v1/videos/${encodeURIComponent(job.upstream_task_id)}`
+        : `${config.apiBaseUrl}/contents/generations/tasks/${encodeURIComponent(job.upstream_task_id)}`;
+      response = await fetchImpl(pollUrl, {
         method: "GET",
         headers: { Authorization: `Bearer ${config.apiKey}` },
         signal: AbortSignal.timeout(Math.min(config.createTimeoutMs, 30_000))
@@ -651,6 +847,29 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
     const upstreamStatus = extractStatus(payload);
     const attempts = Number(job.poll_attempts || 0) + 1;
     if (SUCCESS_STATUSES.has(upstreamStatus)) {
+      if (config.inputsV2Enabled) {
+        const billingStatus = extractBillingStatus(payload);
+        if (billingStatus !== "settled") {
+          return updateVideoJobPoll(job.id, {
+            status: "running",
+            upstreamStatus,
+            pollAttempts: attempts,
+            nextPollAt: new Date(now.getTime() + config.pollIntervalMs).toISOString(),
+            now: now.toISOString()
+          });
+        }
+        const usageTokens = extractVideoUsageTokens(payload);
+        if (!usageTokens) {
+          return markVideoJobUncertain(job.id, {
+            code: "missing_usage",
+            message: "视频已生成，用量待核对，预扣积分暂时保留",
+            now: now.toISOString()
+          });
+        }
+        const contentUrl = `${config.apiBaseUrl}/v1/videos/${encodeURIComponent(job.upstream_task_id)}/content`;
+        markVideoSaving(job.id, contentUrl, now.toISOString(), { usageTokens });
+        return downloadAndFinalize(getVideoJobById(job.id), { resetDownloadAttempts: true });
+      }
       const videoUrl = extractVideoUrl(payload);
       if (!videoUrl) {
         if (attempts >= 4) {
@@ -787,7 +1006,7 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
 
   return {
     config,
-    directories: { videoRoot, framesDir, videosDir, tempDir },
+    directories: { videoRoot, framesDir, videosDir, tempDir, inputsDir },
     publicConfig: () => publicVideoConfig(config),
     publicJob,
     normalizeFrame,

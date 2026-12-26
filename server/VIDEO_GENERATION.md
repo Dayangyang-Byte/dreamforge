@@ -1,11 +1,12 @@
 # DreamForge 视频生成（图生视频）
 
-入口：`/video`（前端）与 `/api/video/*`（后端）。用户上传一张首帧图片并填写动作/镜头描述，后端调用上游异步视频任务、轮询结果并保存 MP4 到本地运行时目录。
+入口：`/video`（前端）与 `/api/video/*`（后端）。用户上传一张首帧图片并填写动作/镜头描述，还可选加一张尾帧、参考图（图片合计最多 9 张）和参考视频（最多 3 段），后端调用上游异步视频任务、轮询结果并保存 MP4 到本地运行时目录。
 
 ## 计费与规则
 
 - 时长固定为 5 秒或 10 秒，输出规格 720P。
-- 默认 5 积分/秒：5 秒 25 积分，10 秒 50 积分；1 积分按 0.1 元展示估算。
+- 按实际 token 用量动态计价：预估 token =（参考视频总秒数 + 输出秒数）× 宽 × 高 × 24 / 1024（720p 即 ×720×1280×24/1024）；预估积分 = ceil(预估 token × 模型单价 × (1 + 加价率) × 10)（1 元=10 积分，预估另加 5% 缓冲）。
+- 模型单价（VC 模型广场 sd mini/fast，rate_multiplier 0.45）：fast 0.00001665 元/token，mini 0.00001035 元/token；实际按 usage.completion_tokens 结算，多退少补，无 usage 不结算；1 积分按 0.1 元展示。
 - 提交时预扣积分；上游明确失败、轮询失败或提交前明确未发出时自动全额退回。
 - 上游可能已经生成但本地无法确认/下载时进入 `needs_attention`，积分暂时保留，由管理员查询上游任务后同步或退款。
 - 同一账号同时只允许一个进行中的视频任务；同一幂等键重复提交不会重复扣费。
@@ -18,9 +19,16 @@
 | `VIDEO_API_KEY` | 空 | 上游 API Key；未配置时 `/video` 显示服务不可用 |
 | `VIDEO_MODEL_FAST` | `doubao-seedance-2-0-fast-260128` | Fast 模型的实际上游模型名 |
 | `VIDEO_MODEL_MINI` | `doubao-seedance-2-0-mini-260615` | Mini 模型的实际上游模型名 |
-| `VIDEO_CREDIT_PER_SECOND` | `5` | 每秒积分 |
+| `VIDEO_CREDIT_PER_SECOND` | `5` | 旧版每秒积分（`videoTokenPrices` 未设置时的回退） |
 | `VIDEO_CREDIT_CNY_RATE` | `0.1` | 1 积分对应的人民币展示值 |
+| `VIDEO_TOKEN_PRICE_FAST` | `0.00001665` | fast 每 token 成本单价（元） |
+| `VIDEO_TOKEN_PRICE_MINI` | `0.00001035` | mini 每 token 成本单价（元） |
+| `VIDEO_MARKUP_RATE` | `0.2` | 成本加价率（默认 20%） |
 | `VIDEO_MAX_FRAME_BYTES` | `12582912` | 首帧请求体字节上限（12MB） |
+| `VIDEO_MAX_IMAGES` | `9` | 首帧 + 尾帧 + 参考图的图片总数上限 |
+| `VIDEO_MAX_REFERENCE_VIDEOS` | `3` | 参考视频段数上限 |
+| `VIDEO_MAX_REFERENCE_VIDEO_BYTES` | `104857600` | 单段参考视频字节上限（100MB） |
+| `VIDEO_INPUTS_V2` | 开 | 设为 `0` 时回退旧单首帧 `/contents/generations/tasks` 通道 |
 | `VIDEO_MAX_VIDEO_BYTES` | `314572800` | 下载成片字节上限（300MB） |
 | `VIDEO_POLL_INTERVAL_MS` | `5000` | 上游轮询间隔 |
 | `VIDEO_POLL_TIMEOUT_MS` | `1800000` | 单任务轮询超时（30 分钟） |
@@ -34,6 +42,7 @@
 运行目录由 `APP_RUNTIME_DIR` 指定（未指定时为仓库上一级的 `_runtime/image-gen-studio`）。视频文件保存到：
 
 - 首帧：`<runtime>/video-media/frames/`
+- 参考图 / 参考视频：`<runtime>/video-media/inputs/`
 - 成片：`<runtime>/video-media/videos/`
 - 临时下载：`<runtime>/video-media/temp/`
 
@@ -41,12 +50,13 @@
 
 ## 上游接口约定
 
-上游使用 Token 鉴权（`Authorization: Bearer <VIDEO_API_KEY>`）：
+默认 `VIDEO_INPUTS_V2` 开时，上游使用 Token 鉴权（`Authorization: Bearer <VIDEO_API_KEY>`）：
 
-- 创建：`POST {base}/contents/generations/tasks`，请求体包含 `model`、`content`（首帧图片 data URL 与文本提示）以及模型参数（时长、分辨率等）。
-- 查询：`GET {base}/contents/generations/tasks/{taskId}`，识别 `queued/running/succeeded/failed/expired` 等状态，成功时从 `content.video_url` 等字段取成片地址。
+- 创建：`POST {base}/v1/videos`，请求体包含 `model`、`prompt`、`duration`、`resolution`、`aspect_ratio: "adaptive"`、`images`（`[{url, role}]`，role 为 `first_frame` / `last_frame` / `reference_image`）和可选 `videos`（`[{url, role: "reference_video"}]`）。
+- 查询：`GET {base}/v1/videos/{taskId}`，等 `status=completed` 且 `billing_status=settled` 后，再把 `GET {base}/v1/videos/{taskId}/content`（带 Bearer）下载成片。
+- 设 `VIDEO_INPUTS_V2=0` 时走旧通道 `POST {base}/contents/generations/tasks`，请求体含 `content`（首帧图片 data URL 与文本提示）。
 
-上传前会压缩并校验首帧（仅 JPG/PNG/WebP，像素与比例限制），不把原始大图直接转发给上游。成片下载有 SSRF 防护：默认拒绝私网/环回地址；重定向逐跳校验目标地址，不自动跟随未校验跳转。
+上传前会压缩并校验图片（仅 JPG/PNG/WebP，像素与比例限制），不把原始大图直接转发给上游。成片下载有 SSRF 防护：默认拒绝私网/环回地址；重定向逐跳校验目标地址，不自动跟随未校验跳转。
 
 ## 运维接口
 

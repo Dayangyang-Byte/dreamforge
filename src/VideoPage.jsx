@@ -35,8 +35,8 @@ const textByLanguage = {
     rateLabel: "统一计费",
     perSecond: "积分 / 秒",
     cnyHint: "积分不足？前往会员中心充值",
-    stepFrame: "上传首帧",
-    stepFrameHint: "JPG / PNG / WebP，建议画面清晰、主体明确",
+    stepFrame: "上传首帧（必填）＋参考素材（可选）",
+    stepFrameHint: "首帧必填；可加尾帧、参考图和参考视频，建议画面清晰、主体明确",
     dropTitle: "点击或拖拽上传首帧",
     dropHint: "支持 JPG、PNG、WebP，最大 12MB",
     replace: "更换",
@@ -71,6 +71,21 @@ const textByLanguage = {
     frameRatio: "首帧比例暂不支持，请使用常规横图或竖图",
     frameTooLarge: "图片过大，请换一张更小的图片",
     frameReady: "首帧已就绪",
+    extraOptional: "可选素材",
+    lastFrame: "尾帧",
+    lastFrameHint: "可选，指定最后一帧落在哪里",
+    addLastFrame: "上传尾帧",
+    referenceImages: "参考图",
+    referenceImagesHint: "可选，最多 {count} 张",
+    addReferenceImages: "添加参考图",
+    referenceVideos: "参考视频",
+    referenceVideosHint: "可选，最多 {count} 段，MP4 / WebM / MOV",
+    addReferenceVideos: "添加参考视频",
+    imageLimit: "图片素材最多 {count} 张（首帧 + 尾帧 + 参考图）",
+    referenceVideoLimit: "参考视频最多 {count} 段",
+    referenceVideoInvalid: "请上传 MP4、WebM 或 MOV 格式的参考视频",
+    referenceVideoTooLarge: "参考视频过大，请换一个小一点的文件",
+    extraReady: "已添加",
     idleTitle: "你的短片会出现在这里",
     idleHint: "上传首帧并写下描述，生成结果会自动保存在历史记录。",
     idleTags: ["720P", "5 / 10 秒", "MP4 下载"],
@@ -128,8 +143,8 @@ const textByLanguage = {
     rateLabel: "Simple pricing",
     perSecond: "credits / sec",
     cnyHint: "Need more credits? Top up in Member Center",
-    stepFrame: "Upload first frame",
-    stepFrameHint: "JPG / PNG / WebP. Clear subject and composition work best",
+    stepFrame: "Upload first frame (required) + optional inputs",
+    stepFrameHint: "First frame required; add a last frame, reference images and reference videos if you have them",
     dropTitle: "Click or drag to upload a first frame",
     dropHint: "JPG, PNG, WebP · up to 12MB",
     replace: "Replace",
@@ -164,6 +179,21 @@ const textByLanguage = {
     frameRatio: "Unsupported frame aspect ratio. Use a regular landscape or portrait image.",
     frameTooLarge: "Image is too large. Try a smaller file.",
     frameReady: "First frame ready",
+    extraOptional: "Optional inputs",
+    lastFrame: "Last frame",
+    lastFrameHint: "Optional. Pin where the final frame lands.",
+    addLastFrame: "Add last frame",
+    referenceImages: "Reference images",
+    referenceImagesHint: "Optional, up to {count} images",
+    addReferenceImages: "Add reference images",
+    referenceVideos: "Reference videos",
+    referenceVideosHint: "Optional, up to {count} · MP4 / WebM / MOV",
+    addReferenceVideos: "Add reference videos",
+    imageLimit: "At most {count} images in total (first frame + last frame + reference images)",
+    referenceVideoLimit: "At most {count} reference videos",
+    referenceVideoInvalid: "Upload MP4, WebM or MOV reference videos",
+    referenceVideoTooLarge: "Reference video is too large. Try a smaller file.",
+    extraReady: "Added",
     idleTitle: "Your video will appear here",
     idleHint: "Upload a frame and write a prompt. Results are saved automatically in History.",
     idleTags: ["720P", "5 / 10 sec", "MP4 download"],
@@ -270,6 +300,36 @@ async function readJson(response) {
   }
 }
 
+function readVideoDuration(file) {
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const video = document.createElement("video");
+    video.preload = "metadata";
+    video.onloadedmetadata = () => {
+      const seconds = Number.isFinite(video.duration) ? video.duration : 0;
+      URL.revokeObjectURL(objectUrl);
+      resolve(seconds > 0 ? Math.round(seconds * 10) / 10 : 0);
+    };
+    video.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(0);
+    };
+    video.src = objectUrl;
+  });
+}
+
+function estimateVideoCredits(config, modelId, duration, referenceDurationSec = 0) {
+  const unitPrice = Number(config?.videoTokenPrices?.[modelId] || 0);
+  if (!unitPrice) return { tokens: 0, credits: Math.ceil(Number(config?.creditPerSecond || 5) * Number(duration || 5)) };
+  const seconds = Math.max(0, Number(duration) || 0) + Math.max(0, Number(referenceDurationSec) || 0);
+  const tokens = Math.ceil((seconds * 1280 * 720 * 24) / 1024);
+  const credits = Math.ceil(
+    (tokens * (1 + Number(config?.videoEstimateBufferRate || 0)) * unitPrice * (1 + Number(config?.videoMarkupRate || 0))) /
+      Number(config?.creditCnyRate || 0.1)
+  );
+  return { tokens, credits };
+}
+
 function prepareFrame(file, maxFrameBytes) {
   return new Promise((resolve, reject) => {
     if (!file || !/^image\/(png|jpeg|jpg|webp)$/i.test(file.type || "")) {
@@ -359,6 +419,9 @@ export default function VideoPage({
   const [duration, setDuration] = useState(5);
   const [prompt, setPrompt] = useState("");
   const [frame, setFrame] = useState(null);
+  const [lastFrame, setLastFrame] = useState(null);
+  const [referenceImages, setReferenceImages] = useState([]);
+  const [referenceVideos, setReferenceVideos] = useState([]);
   const [frameBusy, setFrameBusy] = useState(false);
   const [frameError, setFrameError] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -371,6 +434,9 @@ export default function VideoPage({
   const [elapsed, setElapsed] = useState(0);
   const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef(null);
+  const lastFrameInputRef = useRef(null);
+  const referenceImagesInputRef = useRef(null);
+  const referenceVideosInputRef = useRef(null);
   const idempotencyRef = useRef({ key: "", signature: "" });
   const lastJobStatusRef = useRef("");
 
@@ -378,6 +444,9 @@ export default function VideoPage({
   const creditPerSecond = Number(config?.creditPerSecond || 5);
   const creditCnyRate = Number(config?.creditCnyRate || 0.1);
   const maxFrameBytes = Number(config?.maxFrameBytes || 12 * 1024 * 1024);
+  const maxImages = Number(config?.maxImages || 9);
+  const maxReferenceVideos = Number(config?.maxReferenceVideos || 3);
+  const maxReferenceVideoBytes = Number(config?.maxReferenceVideoBytes || 100 * 1024 * 1024);
   const durations = Array.isArray(config?.durations) && config.durations.length ? config.durations : [5, 10];
   const models = useMemo(() => {
     const list = Array.isArray(config?.models) && config.models.length ? config.models : [
@@ -388,7 +457,9 @@ export default function VideoPage({
   }, [config, copy]);
   const selectedModel = models.find((item) => item.id === modelId) || models[0];
   const modelLabel = selectedModel ? (language === "zh" ? `${selectedModel.label} · ${selectedModel.id === "fast" ? copy.modelFast : copy.modelMini}` : selectedModel.label) : "";
-  const cost = creditPerSecond * Number(duration || 5);
+  const referenceDurationSec = referenceVideos.reduce((sum, item) => sum + Number(item.durationSec || 0), 0);
+  const videoEstimate = estimateVideoCredits(config, modelId, duration, referenceDurationSec);
+  const cost = videoEstimate.credits;
   const estimatedCny = Number((cost * creditCnyRate).toFixed(2));
   const isActive = Boolean(job && ACTIVE_STATUSES.has(job.status));
   const isSavingOrConfirming = job && ["saving", "uncertain", "needs_attention"].includes(job.status);
@@ -573,6 +644,90 @@ export default function VideoPage({
     idempotencyRef.current = { key: "", signature: "" };
   }
 
+  async function handleLastFrameFile(file) {
+    if (!file) return;
+    setFrameError("");
+    setFrameBusy(true);
+    try {
+      setLastFrame(await prepareFrame(file, maxFrameBytes));
+      idempotencyRef.current = { key: "", signature: "" };
+    } catch (error) {
+      setFrameError(frameErrorMessage(error?.message));
+    } finally {
+      setFrameBusy(false);
+      if (lastFrameInputRef.current) lastFrameInputRef.current.value = "";
+    }
+  }
+
+  function removeLastFrame() {
+    setLastFrame(null);
+    setFrameError("");
+    idempotencyRef.current = { key: "", signature: "" };
+  }
+
+  async function handleReferenceImageFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    setFrameError("");
+    setFrameBusy(true);
+    try {
+      const room = maxImages - 1 - (lastFrame ? 1 : 0) - referenceImages.length;
+      if (files.length > room) throw new Error("IMAGE_LIMIT");
+      const prepared = [];
+      for (const file of files) prepared.push(await prepareFrame(file, maxFrameBytes));
+      setReferenceImages((current) => [...current, ...prepared]);
+      idempotencyRef.current = { key: "", signature: "" };
+    } catch (error) {
+      setFrameError(error?.message === "IMAGE_LIMIT" ? copy.imageLimit.replace("{count}", String(maxImages)) : frameErrorMessage(error?.message));
+    } finally {
+      setFrameBusy(false);
+      if (referenceImagesInputRef.current) referenceImagesInputRef.current.value = "";
+    }
+  }
+
+  function removeReferenceImage(index) {
+    setReferenceImages((current) => current.filter((_, i) => i !== index));
+    setFrameError("");
+    idempotencyRef.current = { key: "", signature: "" };
+  }
+
+  async function handleReferenceVideoFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    setFrameError("");
+    setFrameBusy(true);
+    try {
+      if (referenceVideos.length + files.length > maxReferenceVideos) throw new Error("REFERENCE_VIDEO_LIMIT");
+      const prepared = [];
+      for (const file of files) {
+        if (!/^video\/(mp4|webm|quicktime)$/i.test(file.type || "")) throw new Error("INVALID_REFERENCE_VIDEO");
+        if (file.size > maxReferenceVideoBytes) throw new Error("REFERENCE_VIDEO_TOO_LARGE");
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("INVALID_REFERENCE_VIDEO"));
+          reader.readAsDataURL(file);
+        });
+        prepared.push({ name: file.name, size: file.size, dataUrl, durationSec: await readVideoDuration(file) });
+      }
+      setReferenceVideos((current) => [...current, ...prepared]);
+      idempotencyRef.current = { key: "", signature: "" };
+    } catch (error) {
+      if (error?.message === "REFERENCE_VIDEO_LIMIT") setFrameError(copy.referenceVideoLimit.replace("{count}", String(maxReferenceVideos)));
+      else if (error?.message === "REFERENCE_VIDEO_TOO_LARGE") setFrameError(copy.referenceVideoTooLarge);
+      else setFrameError(copy.referenceVideoInvalid);
+    } finally {
+      setFrameBusy(false);
+      if (referenceVideosInputRef.current) referenceVideosInputRef.current.value = "";
+    }
+  }
+
+  function removeReferenceVideo(index) {
+    setReferenceVideos((current) => current.filter((_, i) => i !== index));
+    setFrameError("");
+    idempotencyRef.current = { key: "", signature: "" };
+  }
+
   function applyTip(tip) {
     if (isActive) return;
     setPrompt((current) => {
@@ -608,6 +763,15 @@ export default function VideoPage({
       setSubmitError(copy.needFrame);
       return;
     }
+    const imageInputs = [
+      { dataUrl: frameDataUrl, role: "first_frame" },
+      ...(lastFrame ? [{ dataUrl: lastFrame.dataUrl, role: "last_frame" }] : []),
+      ...referenceImages.map((item) => ({ dataUrl: item.dataUrl, role: "reference_image" }))
+    ];
+    if (imageInputs.length > maxImages) {
+      setSubmitError(copy.imageLimit.replace("{count}", String(maxImages)));
+      return;
+    }
     if (!cleanPrompt) {
       setSubmitError(copy.needPrompt);
       return;
@@ -616,7 +780,7 @@ export default function VideoPage({
       setSubmitError(copy.promptTooLong);
       return;
     }
-    const signature = JSON.stringify([modelId, duration, cleanPrompt, frameDataUrl]);
+    const signature = JSON.stringify([modelId, duration, cleanPrompt, imageInputs, referenceVideos]);
     if (!idempotencyRef.current.key || idempotencyRef.current.signature !== signature) {
       idempotencyRef.current = { key: makeIdempotencyKey(), signature };
     }
@@ -634,6 +798,8 @@ export default function VideoPage({
           modelId,
           duration: Number(duration),
           prompt: cleanPrompt,
+          images: imageInputs,
+          videos: referenceVideos.map((item) => ({ dataUrl: item.dataUrl })),
           frameDataUrl
         })
       });
@@ -713,7 +879,7 @@ export default function VideoPage({
         </div>
         <div className="video-rate-card">
           <span>{copy.rateLabel}</span>
-          <div><strong>{creditPerSecond}</strong> <b>{copy.perSecond}</b></div>
+          <div><strong>{language === "zh" ? "按实际用量" : "Actual usage"}</strong> <b>{language === "zh" ? "结算" : "billed"}</b></div>
           <button type="button" onClick={() => onNeedLogin?.()}>{copy.cnyHint}</button>
         </div>
       </section>
@@ -778,6 +944,68 @@ export default function VideoPage({
             onChange={(event) => handleFrameFile(event.target.files?.[0])}
           />
           {frameError && <p className="video-inline-error"><AlertTriangle size={14} /> {frameError}</p>}
+
+          <div className="video-extra-inputs">
+            <div className="video-extra-group">
+              <div className="video-extra-head">
+                <strong>{copy.extraOptional} · {copy.lastFrame}</strong>
+                <small>{copy.lastFrameHint}</small>
+              </div>
+              {lastFrame ? (
+                <div className="video-extra-item">
+                  <img src={lastFrame.dataUrl} alt={copy.lastFrame} />
+                  <span title={lastFrame.name}>{lastFrame.name}</span>
+                  <button type="button" onClick={removeLastFrame} disabled={isActive || frameBusy} aria-label={copy.remove}><Trash2 size={12} /></button>
+                </div>
+              ) : (
+                <button type="button" className="video-extra-add" onClick={() => lastFrameInputRef.current?.click()} disabled={isActive || frameBusy || submitting}>{copy.addLastFrame}</button>
+              )}
+              <input ref={lastFrameInputRef} type="file" accept="image/png,image/jpeg,image/webp" className="video-file-input" onChange={(event) => handleLastFrameFile(event.target.files?.[0])} />
+            </div>
+
+            <div className="video-extra-group">
+              <div className="video-extra-head">
+                <strong>{copy.extraOptional} · {copy.referenceImages}</strong>
+                <small>{copy.referenceImagesHint.replace("{count}", String(maxImages - 1))}</small>
+              </div>
+              {referenceImages.length > 0 && (
+                <div className="video-extra-list">
+                  {referenceImages.map((item, index) => (
+                    <div className="video-extra-item" key={`${item.name}-${index}`}>
+                      <img src={item.dataUrl} alt={`${copy.referenceImages} ${index + 1}`} />
+                      <span title={item.name}>{item.name}</span>
+                      <button type="button" onClick={() => removeReferenceImage(index)} disabled={isActive || frameBusy} aria-label={copy.remove}><Trash2 size={12} /></button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <button type="button" className="video-extra-add" onClick={() => referenceImagesInputRef.current?.click()} disabled={isActive || frameBusy || submitting || (1 + (lastFrame ? 1 : 0) + referenceImages.length >= maxImages)}>
+                {copy.addReferenceImages}
+              </button>
+              <input ref={referenceImagesInputRef} type="file" accept="image/png,image/jpeg,image/webp" multiple className="video-file-input" onChange={(event) => handleReferenceImageFiles(event.target.files)} />
+            </div>
+
+            <div className="video-extra-group">
+              <div className="video-extra-head">
+                <strong>{copy.extraOptional} · {copy.referenceVideos}</strong>
+                <small>{copy.referenceVideosHint.replace("{count}", String(maxReferenceVideos))}</small>
+              </div>
+              {referenceVideos.length > 0 && (
+                <div className="video-extra-list">
+                  {referenceVideos.map((item, index) => (
+                    <div className="video-extra-item" key={`${item.name}-${index}`}>
+                      <span title={item.name}>{item.name}</span>
+                      <button type="button" onClick={() => removeReferenceVideo(index)} disabled={isActive || frameBusy} aria-label={copy.remove}><Trash2 size={12} /></button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <button type="button" className="video-extra-add" onClick={() => referenceVideosInputRef.current?.click()} disabled={isActive || frameBusy || submitting || referenceVideos.length >= maxReferenceVideos}>
+                {copy.addReferenceVideos}
+              </button>
+              <input ref={referenceVideosInputRef} type="file" accept="video/mp4,video/webm,video/quicktime" multiple className="video-file-input" onChange={(event) => handleReferenceVideoFiles(event.target.files)} />
+            </div>
+          </div>
 
           <div className="video-step-head is-compact">
             <span className="video-step-no">02</span>
@@ -850,7 +1078,7 @@ export default function VideoPage({
                     <span className="video-choice-radio">{Number(duration) === Number(seconds) ? <Check size={12} /> : null}</span>
                     <span>
                       <strong>{seconds} {copy.seconds}</strong>
-                      <small>{seconds * creditPerSecond} {copy.creditsLabel.toLowerCase()}</small>
+                      <small>{estimateVideoCredits(config, modelId, seconds, referenceDurationSec).credits} {copy.creditsLabel.toLowerCase()}</small>
                     </span>
                   </button>
                 ))}
@@ -995,7 +1223,7 @@ export default function VideoPage({
           ) : null}
 
           {pollError ? <p className="video-inline-error"><AlertTriangle size={14} /> {pollError}</p> : null}
-          <p className="video-preview-foot">{copy.costLabel}: {creditPerSecond} {copy.perSecond} · {copy.policies[1][0]}</p>
+          <p className="video-preview-foot">{copy.costLabel}: {cost} {copy.creditsLabel.toLowerCase()} · {copy.policies[1][0]}</p>
         </aside>
       </div>
 

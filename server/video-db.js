@@ -31,6 +31,7 @@ export function initVideoTables(db = getDatabase()) {
       frame_url TEXT,
       frame_width INTEGER,
       frame_height INTEGER,
+      inputs_json TEXT NOT NULL DEFAULT '[]',
       status TEXT NOT NULL,
       upstream_status TEXT,
       upstream_task_id TEXT,
@@ -42,6 +43,9 @@ export function initVideoTables(db = getDatabase()) {
       error TEXT,
       error_code TEXT,
       credit_cost INTEGER NOT NULL,
+      usage_tokens INTEGER,
+      pricing_json TEXT,
+      settled_credits INTEGER,
       refunded INTEGER NOT NULL DEFAULT 0,
       poll_attempts INTEGER NOT NULL DEFAULT 0,
       download_attempts INTEGER NOT NULL DEFAULT 0,
@@ -59,6 +63,19 @@ export function initVideoTables(db = getDatabase()) {
     CREATE INDEX IF NOT EXISTS idx_video_jobs_status_next_poll
       ON video_jobs(status, next_poll_at);
   `);
+  const columns = db.prepare("PRAGMA table_info(video_jobs)").all();
+  if (!columns.some((column) => column.name === "inputs_json")) {
+    db.exec("ALTER TABLE video_jobs ADD COLUMN inputs_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  for (const [name, definition] of [
+    ["usage_tokens", "INTEGER"],
+    ["pricing_json", "TEXT"],
+    ["settled_credits", "INTEGER"]
+  ]) {
+    if (!columns.some((column) => column.name === name)) {
+      db.exec(`ALTER TABLE video_jobs ADD COLUMN ${name} ${definition}`);
+    }
+  }
 }
 
 function toPublicStatusRow(row) {
@@ -73,6 +90,9 @@ function toPublicStatusRow(row) {
     frameUrl: row.frame_url,
     frameWidth: row.frame_width,
     frameHeight: row.frame_height,
+    inputs: (() => {
+      try { return JSON.parse(row.inputs_json || "[]"); } catch { return []; }
+    })(),
     status: row.status,
     upstreamStatus: row.upstream_status || "",
     videoUrl: row.video_url || "",
@@ -81,6 +101,11 @@ function toPublicStatusRow(row) {
     error: row.error || "",
     errorCode: row.error_code || "",
     creditCost: row.credit_cost,
+    usageTokens: row.usage_tokens ?? null,
+    pricing: (() => {
+      try { return row.pricing_json ? JSON.parse(row.pricing_json) : null; } catch { return null; }
+    })(),
+    settledCredits: row.settled_credits ?? null,
     refunded: Boolean(row.refunded),
     pollAttempts: row.poll_attempts,
     downloadAttempts: row.download_attempts,
@@ -278,8 +303,8 @@ export function createVideoJobWithHold(input) {
       .prepare(
         `INSERT INTO video_jobs (
           id, account, idempotency_key, request_hash, model, upstream_model, duration, resolution, prompt,
-          frame_path, frame_url, frame_width, frame_height, status, credit_cost, next_poll_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?, ?)`
+          frame_path, frame_url, frame_width, frame_height, inputs_json, status, credit_cost, pricing_json, next_poll_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?, ?, ?)`
       )
       .run(
         input.id,
@@ -295,7 +320,9 @@ export function createVideoJobWithHold(input) {
         input.frameUrl,
         input.frameWidth ?? null,
         input.frameHeight ?? null,
+        input.inputsJson || "[]",
         cost,
+        input.pricingJson || null,
         now,
         now,
         now
@@ -366,14 +393,15 @@ export function updateVideoJobPoll(id, { status, upstreamStatus, nextPollAt, pol
   return getVideoJobById(id);
 }
 
-export function markVideoSaving(id, remoteVideoUrl, now = new Date().toISOString()) {
+export function markVideoSaving(id, remoteVideoUrl, now = new Date().toISOString(), usage = {}) {
   getDatabase()
     .prepare(
       `UPDATE video_jobs
-       SET status = 'saving', upstream_status = 'succeeded', remote_video_url = ?, next_poll_at = ?, updated_at = ?
+       SET status = 'saving', upstream_status = 'succeeded', remote_video_url = ?, next_poll_at = ?, updated_at = ?,
+           usage_tokens = COALESCE(?, usage_tokens), pricing_json = COALESCE(?, pricing_json)
        WHERE id = ? AND status IN ('queued', 'running', 'saving')`
     )
-    .run(remoteVideoUrl, now, now, id);
+    .run(remoteVideoUrl, now, now, usage.usageTokens ?? null, usage.pricingJson ?? null, id);
   return getVideoJobById(id);
 }
 
@@ -410,6 +438,45 @@ export function markVideoSucceeded(id, { videoPath, videoUrl, posterUrl, fileSiz
     )
     .run(videoPath, videoUrl, posterUrl, fileSize ?? null, completedAt, completedAt, id);
   return getVideoJobById(id);
+}
+
+export function settleVideoJobUsage(id, { usageTokens = null, settledCredits = null, pricingJson = null, now = new Date().toISOString() } = {}) {
+  const database = getDatabase();
+  database.exec("BEGIN IMMEDIATE");
+  try {
+    const job = getVideoJobById(id);
+    if (!job || job.settled_credits !== null && job.settled_credits !== undefined) {
+      database.exec("COMMIT");
+      return { job: job || null, changed: false };
+    }
+    const held = Number(job.credit_cost || 0);
+    const actual = Number.isFinite(Number(settledCredits)) ? Math.max(0, Math.ceil(Number(settledCredits))) : held;
+    const delta = held - actual;
+    if (delta > 0) {
+      database.prepare("UPDATE users SET credits = credits + ?, updated_at = ? WHERE account = ?").run(delta, now, job.account);
+      database.prepare(
+        `INSERT INTO credit_logs (account, type, credits, cost, code, model, quality, prompt, ip, created_at)
+         VALUES (?, 'refund', ?, NULL, ?, ?, 'video', ?, '', ?)`
+      ).run(job.account, delta, `video_usage_refund:${id}`, job.model, job.prompt.slice(0, 500), now);
+    } else if (delta < 0) {
+      database.prepare("UPDATE users SET credits = credits + ?, updated_at = ? WHERE account = ?").run(delta, now, job.account);
+      database.prepare(
+        `INSERT INTO credit_logs (account, type, credits, cost, code, model, quality, prompt, ip, created_at)
+         VALUES (?, 'generate', NULL, ?, ?, ?, 'video', ?, '', ?)`
+      ).run(job.account, -delta, `video_usage_settle:${id}`, job.model, job.prompt.slice(0, 500), now);
+    }
+    const result = database
+      .prepare(
+        `UPDATE video_jobs SET settled_credits = ?, usage_tokens = COALESCE(?, usage_tokens), pricing_json = COALESCE(?, pricing_json), updated_at = ?
+         WHERE id = ? AND settled_credits IS NULL`
+      )
+      .run(actual, usageTokens, pricingJson, now, id);
+    database.exec("COMMIT");
+    return { job: getVideoJobById(id), changed: result.changes > 0 };
+  } catch (error) {
+    database.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 function refundJobInTransaction(database, id, { code, message, allowAnyNonSucceeded = false, now = new Date().toISOString() }) {

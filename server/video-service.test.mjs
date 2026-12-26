@@ -21,7 +21,8 @@ const TEST_ENV = {
   VIDEO_API_KEY: "test-key",
   VIDEO_POLL_INTERVAL_MS: "1",
   VIDEO_POLL_TIMEOUT_MS: "600000",
-  VIDEO_CREDIT_PER_SECOND: "5"
+  VIDEO_CREDIT_PER_SECOND: "5",
+  VIDEO_INPUTS_V2: "0"
 };
 
 let frameDataUrl;
@@ -120,31 +121,31 @@ test("create -> poll -> download -> idempotent retry keeps one charge", async ()
   assert.equal(created.duplicate, false);
   assert.equal(created.job.status, "queued");
   assert.equal(created.job.upstream_task_id, "task-1");
-  assert.equal(created.credits, 75);
-  assert.equal(creditsOf(), 75);
+  assert.equal(created.credits, 77);
+  assert.equal(creditsOf(), 77);
   const logs = getDatabase().prepare("SELECT * FROM credit_logs WHERE account = ? ORDER BY id").all("u@test.com");
   assert.equal(logs.length, 1);
   assert.equal(logs[0].type, "generate");
-  assert.equal(Number(logs[0].cost), 25);
+  assert.equal(Number(logs[0].cost), 23);
   assert.equal(logs[0].code, `video:${created.job.id}`);
 
   phase = "running";
   const running = await service.pollJob(created.job.id, { now: new Date(Date.now() + 1000) });
   assert.equal(running.status, "running");
-  assert.equal(creditsOf(), 75);
+  assert.equal(creditsOf(), 77);
 
   const succeeded = await service.pollJob(created.job.id, { now: new Date(Date.now() + 2000) });
   assert.equal(succeeded.status, "succeeded");
   assert.equal(succeeded.video_url, `/video-media/videos/${created.job.id}.mp4`);
   assert.equal(succeeded.refunded, 0);
-  assert.equal(creditsOf(), 75);
+  assert.equal(creditsOf(), 77);
   const videoPath = path.join(service.directories.videosDir, `${created.job.id}.mp4`);
   assert.equal(fs.existsSync(videoPath), true);
 
   const duplicate = await service.createJob(createInput());
   assert.equal(duplicate.duplicate, true);
   assert.equal(duplicate.job.id, created.job.id);
-  assert.equal(creditsOf(), 75);
+  assert.equal(creditsOf(), 77);
 
   let conflict;
   await assert.rejects(
@@ -170,7 +171,7 @@ test("upstream 4xx refunds once and allows a new job", async () => {
   assert.equal(creditsOf(), 100);
   const firstLogs = getDatabase().prepare("SELECT * FROM credit_logs WHERE account = ? ORDER BY id").all("u@test.com");
   assert.deepEqual(firstLogs.map((item) => item.type), ["generate", "refund"]);
-  assert.equal(Number(firstLogs[1].credits), 25);
+  assert.equal(Number(firstLogs[1].credits), 23);
   assert.equal(firstLogs[1].code, `video_refund:${rejected.job.id}`);
 
   const again = await service.adminRefundJob(rejected.job.id);
@@ -181,7 +182,7 @@ test("upstream 4xx refunds once and allows a new job", async () => {
   status = 200;
   const next = await service.createJob(createInput({ idempotencyKey: "idem-key-0002" }));
   assert.equal(next.job.status, "queued");
-  assert.equal(creditsOf(), 75);
+  assert.equal(creditsOf(), 77);
 });
 
 test("5xx, timeout, missing task id and ambiguous network failures keep hold as needs_attention", async () => {
@@ -200,7 +201,7 @@ test("5xx, timeout, missing task id and ambiguous network failures keep hold as 
     const result = await service.createJob(createInput({ idempotencyKey: `idem-uncertain-${index}` }));
     assert.equal(result.job.status, "needs_attention", `case ${index}`);
     assert.equal(result.job.refunded, 0, `case ${index}`);
-    assert.equal(creditsOf(), 75, `case ${index}`);
+    assert.equal(creditsOf(), 77, `case ${index}`);
   }
 });
 
@@ -226,11 +227,11 @@ test("poll failure refunds; poll network errors never refund", async () => {
     return jsonResponse({ id: "task-fail", status: "failed", error: { message: "content rejected" } }, 200);
   };
   const created = await service.createJob(createInput());
-  assert.equal(creditsOf(), 75);
+  assert.equal(creditsOf(), 77);
   mode = "network";
   const afterNetwork = await service.pollJob(created.job.id, { now: new Date(Date.now() + 1000) });
   assert.equal(afterNetwork.status, "queued");
-  assert.equal(creditsOf(), 75);
+  assert.equal(creditsOf(), 77);
   assert.equal(afterNetwork.poll_attempts, 1);
 
   mode = "failed";
@@ -248,7 +249,7 @@ test("active job blocks a differently keyed submission until it settles", async 
     () => service.createJob(createInput({ idempotencyKey: "idem-key-0002" })),
     (error) => error.status === 409 && error.code === "ACTIVE_VIDEO_JOB"
   );
-  assert.equal(creditsOf(), 75);
+  assert.equal(creditsOf(), 77);
 });
 
 test("download retry succeeds without another charge", async () => {
@@ -267,11 +268,11 @@ test("download retry succeeds without another charge", async () => {
   await service.pollDueJobs(new Date(Date.now() + 1000));
   const saving = getVideoJobById(created.job.id);
   assert.equal(saving.status, "saving");
-  assert.equal(creditsOf(), 75);
+  assert.equal(creditsOf(), 77);
   await service.pollDueJobs(new Date(Date.now() + 120000));
   const done = getVideoJobById(created.job.id);
   assert.equal(done.status, "succeeded");
-  assert.equal(creditsOf(), 75);
+  assert.equal(creditsOf(), 77);
   assert.equal(downloadCount, 2);
 });
 
@@ -294,7 +295,7 @@ test("admin sync recovers a held upstream task and finish saves video", async ()
   status = "succeeded";
   const synced = await service.adminSyncJob(created.job.id);
   assert.equal(synced.status, "succeeded");
-  assert.equal(creditsOf(), 75);
+  assert.equal(creditsOf(), 77);
 });
 
 test("private video hosts are blocked by default", async () => {
@@ -315,7 +316,7 @@ test("private video hosts are blocked by default", async () => {
   const done = getVideoJobById(created.job.id);
   assert.equal(done.status, "needs_attention");
   assert.equal(done.error_code, "invalid_video_url");
-  assert.equal(creditsOf(), 75);
+  assert.equal(creditsOf(), 77);
 });
 
 test("download redirects to a private host are blocked", async () => {
@@ -340,7 +341,7 @@ test("download redirects to a private host are blocked", async () => {
   assert.equal(saving.status, "saving");
   assert.equal(saving.download_attempts, 1);
   assert.equal(calls.some((call) => call.url.includes("127.0.0.1")), false);
-  assert.equal(creditsOf(), 75);
+  assert.equal(creditsOf(), 77);
 });
 
 test("admin video stats, filters and credit trace link to the video task", async () => {
