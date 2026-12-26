@@ -459,11 +459,16 @@ export function settleVideoJobUsage(id, { usageTokens = null, settledCredits = n
          VALUES (?, 'refund', ?, NULL, ?, ?, 'video', ?, '', ?)`
       ).run(job.account, delta, `video_usage_refund:${id}`, job.model, job.prompt.slice(0, 500), now);
     } else if (delta < 0) {
-      database.prepare("UPDATE users SET credits = credits + ?, updated_at = ? WHERE account = ?").run(delta, now, job.account);
-      database.prepare(
-        `INSERT INTO credit_logs (account, type, credits, cost, code, model, quality, prompt, ip, created_at)
-         VALUES (?, 'generate', NULL, ?, ?, ?, 'video', ?, '', ?)`
-      ).run(job.account, -delta, `video_usage_settle:${id}`, job.model, job.prompt.slice(0, 500), now);
+      const userRow = database.prepare("SELECT credits FROM users WHERE account = ?").get(job.account);
+      const available = Math.max(0, Number(userRow?.credits || 0));
+      const deduction = Math.min(available, -delta);
+      if (deduction > 0) {
+        database.prepare("UPDATE users SET credits = credits - ?, updated_at = ? WHERE account = ?").run(deduction, now, job.account);
+        database.prepare(
+          `INSERT INTO credit_logs (account, type, credits, cost, code, model, quality, prompt, ip, created_at)
+           VALUES (?, 'generate', NULL, ?, ?, ?, 'video', ?, '', ?)`
+        ).run(job.account, deduction, `video_usage_settle:${id}`, job.model, job.prompt.slice(0, 500), now);
+      }
     }
     const result = database
       .prepare(

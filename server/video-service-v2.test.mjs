@@ -27,7 +27,7 @@ test.before(async () => {
   videoDataUrl = `data:video/mp4;base64,${Buffer.from("fake video bytes for validation").toString("base64")}`;
 });
 
-function setup() {
+function setup({ probeDurationSecImpl = () => 5 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "df-video-v2-test-"));
   const runtimeDir = path.join(root, "runtime");
   fs.mkdirSync(runtimeDir, { recursive: true });
@@ -41,6 +41,7 @@ function setup() {
     runtimeDir,
     env: TEST_ENV,
     logger: { warn() {} },
+    probeDurationSecImpl,
     fetchImpl: async (url, options = {}) => service.__fetchHandler(String(url), options)
   });
   return { service };
@@ -118,6 +119,37 @@ test("v2 sends images with roles, polls /v1/videos, waits for settled, downloads
   assert.equal(second.usage_tokens, 216900);
   assert.equal(second.settled_credits, 44);
   assert.equal(polls, 2);
+  // Hold for 5s output + 5s reference video = 46 credits; actual usage costs 44 -> 2 credits refunded.
+  assert.equal(getDatabase().prepare("SELECT credits FROM users WHERE account = ?").get("u@test.com").credits, 56);
+});
+
+test("v2 rejects reference video when duration probe fails and never overdraws balance on settle", async () => {
+  const noProbe = setup({ probeDurationSecImpl: () => 0 });
+  await assert.rejects(
+    () => noProbe.service.createJob(input({ referenceVideos: [{ dataUrl: videoDataUrl }] })),
+    (error) => error.code === "REFERENCE_VIDEO_DURATION_UNKNOWN"
+  );
+  assert.equal(getDatabase().prepare("SELECT credits FROM users WHERE account = ?").get("u@test.com").credits, 100);
+
+  const highUsage = setup({ probeDurationSecImpl: () => 5 });
+  highUsage.service.__fetchHandler = async (url, options) => {
+    if (url === "https://upstream.test/v1/videos" && options.method === "POST") {
+      return jsonResponse({ id: "task-overdraw-1", status: "queued", billing_status: "reserved" });
+    }
+    if (url === "https://upstream.test/v1/videos/task-overdraw-1" && options.method === "GET") {
+      return jsonResponse({ id: "task-overdraw-1", status: "completed", billing_status: "settled", usage: { completion_tokens: 867600 } });
+    }
+    if (url === "https://upstream.test/v1/videos/task-overdraw-1/content" && options.method === "GET") {
+      return mp4Response();
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  const created = await highUsage.service.createJob(input({ idempotencyKey: "idem-overdraw-0001", referenceVideos: [{ dataUrl: videoDataUrl }] }));
+  assert.equal(created.job.credit_cost, 46);
+  const done = await highUsage.service.pollJob(created.job.id, { now: new Date(Date.now() + 2000) });
+  assert.equal(done.status, "succeeded");
+  assert.equal(done.settled_credits, 174);
+  assert.equal(getDatabase().prepare("SELECT credits FROM users WHERE account = ?").get("u@test.com").credits, 0);
 });
 
 test("v2 rejects missing first frame and over-limit reference inputs", async () => {

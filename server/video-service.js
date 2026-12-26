@@ -242,7 +242,7 @@ function assertRemoteVideoUrl(rawUrl, { allowPrivate = false } = {}) {
   return parsed.toString();
 }
 
-export function createVideoService({ runtimeDir, env = process.env, fetchImpl = globalThis.fetch, logger = console } = {}) {
+export function createVideoService({ runtimeDir, env = process.env, fetchImpl = globalThis.fetch, logger = console, probeDurationSecImpl = null } = {}) {
   if (!runtimeDir) throw new Error("runtimeDir is required");
   const config = buildVideoConfig(env);
   const videoRoot = path.join(runtimeDir, "video-media");
@@ -354,7 +354,11 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
     if (!buffer.length || buffer.length > config.maxReferenceVideoBytes) {
       throw new VideoServiceError(400, "参考视频过大，请压缩后重试", "REFERENCE_VIDEO_TOO_LARGE");
     }
-    return { buffer, bytes: buffer.length, dataUrl: raw, durationSec: probeVideoDurationSec(buffer) };
+    const durationSec = Number((probeDurationSecImpl || probeVideoDurationSec)(buffer)) || 0;
+    if (durationSec <= 0) {
+      throw new VideoServiceError(400, "无法读取参考视频时长，请换用标准 MP4 视频重试", "REFERENCE_VIDEO_DURATION_UNKNOWN");
+    }
+    return { buffer, bytes: buffer.length, dataUrl: raw, durationSec };
   }
 
   async function removeFileQuietly(filePath) {
