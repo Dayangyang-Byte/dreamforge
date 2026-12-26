@@ -461,6 +461,25 @@ export default function VideoPage({
   const videoEstimate = estimateVideoCredits(config, modelId, duration, referenceDurationSec);
   const cost = videoEstimate.credits;
   const estimatedCny = Number((cost * creditCnyRate).toFixed(2));
+  const hasTokenPricing = Boolean(Number(config?.videoTokenPrices?.[modelId] || 0));
+  const fiveSecCredits = estimateVideoCredits(config, modelId, 5, referenceDurationSec).credits;
+  const tenSecCredits = estimateVideoCredits(config, modelId, 10, referenceDurationSec).credits;
+  const settleNoteText = language === "zh"
+    ? "实际以生成用量为准，多退少补"
+    : "Charged by actual usage — excess refunded, shortfall topped up";
+  const policies = hasTokenPricing
+    ? (language === "zh"
+      ? [
+          ["按实际用量计费", `提交先按预估用量预扣（当前参考素材下 5 秒约 ${fiveSecCredits} 积分、10 秒约 ${tenSecCredits} 积分），实际以生成用量为准，多退少补。`],
+          copy.policies[1],
+          copy.policies[2]
+        ]
+      : [
+          ["Usage-based billing", `Credits are held by estimate (about ${fiveSecCredits} for 5s, ${tenSecCredits} for 10s with current reference inputs), then ${settleNoteText.toLowerCase()}.`],
+          copy.policies[1],
+          copy.policies[2]
+        ])
+    : copy.policies;
   const isActive = Boolean(job && ACTIVE_STATUSES.has(job.status));
   const isSavingOrConfirming = job && ["saving", "uncertain", "needs_attention"].includes(job.status);
   const frameDataUrl = frame?.dataUrl || "";
@@ -1105,6 +1124,7 @@ export default function VideoPage({
               <span>{copy.costLabel}</span>
               <div><strong>{cost}</strong> <b>{language === "zh" ? "积分" : "credits"}</b> <em>≈ ¥{estimatedCny.toFixed(2)}</em></div>
               <small>{user ? `${copy.balance}: ${user.credits} ${language === "zh" ? "积分" : "credits"}` : copy.loginHint}</small>
+              {hasTokenPricing ? <small>{settleNoteText}</small> : null}
             </div>
             <button
               type="submit"
@@ -1277,7 +1297,7 @@ export default function VideoPage({
       </section>
 
       <section className="video-policy-row" aria-label={copy.policyTitle}>
-        {copy.policies.map(([title, description], index) => (
+        {policies.map(([title, description], index) => (
           <article key={title}>
             <span className="video-policy-icon">{index === 0 ? <Coins size={17} /> : index === 1 ? <ShieldCheck size={17} /> : <Clock3 size={17} />}</span>
             <div>
