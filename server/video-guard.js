@@ -112,6 +112,7 @@ export function classifyUpstreamFailure(rawMessage = "", httpStatus = 0, request
   let category = "other";
   let categoryLabel = "上游生成失败";
   let reasonText = cleaned;
+  let userReasonText = "";
 
   if (status === 429 || QUOTA_RE.test(rawText)) {
     if (RATE_LIMIT_RE.test(rawText) && !/额度|余额|欠费|quota|balance/i.test(rawText)) {
@@ -123,37 +124,44 @@ export function classifyUpstreamFailure(rawMessage = "", httpStatus = 0, request
       code = "upstream_quota";
       category = "quota";
       categoryLabel = "服务额度不足";
-      reasonText = "视频服务方额度或余额不足，请稍后重试或联系客服补充通道额度";
+      reasonText = "生成通道额度暂时不足（后台排查项，原始原因见 upstream_error）";
     }
+    userReasonText = "当前生成通道繁忙、排队人数较多，本次未能及时出片（不是您的操作问题）。建议稍等片刻重新提交，或切换另一档模型试试";
   } else if (COPYRIGHT_RE.test(rawText)) {
     code = "upstream_copyright";
     category = "copyright";
     categoryLabel = "版权拦截";
     reasonText = "生成内容触发版权限制（画面或角色可能涉及受版权保护的作品元素），建议更换原创素材或调整描述中的角色、画风指向";
+    userReasonText = "画面或参考素材涉及受版权保护的作品元素，触发了上游版权审核限制（属于版权规则，不是网站故障）。建议换一张原创参考图，或把作品名/角色名换成发色、服装、画风等外观描述后再试";
   } else if (CONTENT_POLICY_RE.test(rawText)) {
     code = "upstream_content_policy";
     category = "policy";
     categoryLabel = "内容审核未过";
     reasonText = "生成内容未通过上游安全审核（提示词或参考图可能涉及敏感元素），请调整画面描述或更换参考图";
+    userReasonText = "提示词或参考图中的部分元素未通过上游内容安全审核。建议调整画面描述、去掉敏感指向，或换一张更干净的参考图再试";
   } else if (PORTRAIT_RE.test(rawText)) {
     code = "upstream_portrait";
     category = "policy";
     categoryLabel = "肖像限制";
     reasonText = "参考素材或画面涉及真人肖像限制，请换用插画/动漫类原创素材";
+    userReasonText = "参考素材涉及真人肖像，上游要求使用非真人或已获授权的素材。建议换用插画、动漫类原创参考图后重试";
   } else if (status === 400 || status === 422) {
     code = "upstream_rejected";
     category = "param";
     categoryLabel = "参数被拒";
     reasonText = cleaned ? `请求参数或素材不符合上游要求（${cleaned}）` : "请求参数或素材不符合上游要求";
+    userReasonText = "图片参数或参考素材不符合当前模型的要求（如尺寸、比例或规格不匹配）。建议换用清晰的 JPG/PNG 图片（常规横版或竖版比例），并适当减少参考图数量后重试";
   } else if (RATE_LIMIT_RE.test(rawText)) {
     code = "upstream_rate_limit";
     category = "quota";
     categoryLabel = "通道限流";
     reasonText = "当前生成通道触发限流，请稍后重试";
+    userReasonText = "当前生成通道触发限流，排队人数较多。稍等片刻重新提交即可";
   }
 
   const shortDetail = String(reasonText || "上游生成失败，未返回具体原因").replace(/[。.!！]+$/g, "").trim();
-  const userMessage = `${shortDetail}。本次预扣积分已全额退回。`;
+  const userDetail = String(userReasonText || shortDetail || "上游生成服务本次未能完成出片，可稍后重试或更换素材后再试").replace(/[。.!！]+$/g, "").trim();
+  const userMessage = `${userDetail}。本次预扣积分已全额退回。`;
   return {
     code,
     category,

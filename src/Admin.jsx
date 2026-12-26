@@ -26,6 +26,7 @@ export function AdminApp() {
   const [lookupBusy, setLookupBusy] = useState(false);
   const [rerunModal, setRerunModal] = useState(null);
   const [batchBusy, setBatchBusy] = useState("");
+  const [videoBackfilling, setVideoBackfilling] = useState(false);
   const [batchModal, setBatchModal] = useState(null);
   const videoQueryRef = useRef({ search: "", status: "all", reason: "all" });
   const [codes, setCodes] = useState([]);
@@ -324,6 +325,23 @@ export function AdminApp() {
         </div>
       </div>
     );
+  }
+
+  async function handleBackfillVideoErrors() {
+    setVideoBackfilling(true);
+    setVideoNotice("");
+    try {
+      const data = await adminFetch("/api/admin/video-jobs/backfill-errors", {
+        method: "POST",
+        body: JSON.stringify({ limit: 30 })
+      });
+      setVideoNotice(`历史原因回填完成：检查 ${data.checked || 0} 条，更新真实原因 ${data.updated || 0} 条（用户积分与退款状态未改动）`);
+      await refreshAll(token, { silent: true });
+    } catch (err) {
+      setVideoNotice(`回填失败：${err.message || "请求出错"}`);
+    } finally {
+      setVideoBackfilling(false);
+    }
   }
 
   async function createRedeemCode(event) {
@@ -1262,6 +1280,8 @@ export function AdminApp() {
                   <span className="video-batch-sep">|</span>
                   <button type="button" onClick={() => handleBatchVideoJobs(videoJobs.map((j) => j.id), "sync")} disabled={Boolean(batchBusy) || !videoJobs.length}>当前筛选前 {Math.min(100, videoJobs.length)} 条批量同步</button>
                   <button type="button" onClick={() => handleBatchVideoJobs(videoJobs.map((j) => j.id), "lookup")} disabled={Boolean(batchBusy) || !videoJobs.length}>当前筛选批量对上游</button>
+                  <span className="video-batch-sep">|</span>
+                  <button type="button" title="只读拉取上游真实失败原因回填到提示文案，绝不改动用户积分或退款状态" onClick={handleBackfillVideoErrors} disabled={videoBackfilling}>{videoBackfilling ? "回填中…" : "回填历史失败原因"}</button>
                   {videoNotice ? <span className="video-ops-notice">{videoNotice}</span> : null}
                 </div>
               </div>
@@ -2154,6 +2174,7 @@ function videoFailureReasonTag(job) {
   if (code === "upstream_portrait") return "原因：肖像限制";
   if (code === "upstream_quota") return "原因：上游额度不足";
   if (code === "upstream_rate_limit") return "原因：上游限流";
+  if (code === "create_rate_limited") return "状态：通道繁忙自动排队重试中";
   if (code === "upstream_rejected" || code === "PROMPT_COPYRIGHT" || code === "PROMPT_REJECTED") return "原因：参数/前置拦截";
   if (code === "admin_refund") return "人工退款";
   if (code === "user_abandon_rerun") return "用户取消重跑";

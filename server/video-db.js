@@ -448,10 +448,61 @@ export function attachVideoTask(id, { upstreamTaskId, upstreamStatus = "queued",
     .prepare(
       `UPDATE video_jobs
        SET upstream_task_id = ?, upstream_status = ?, status = ?, next_poll_at = ?, updated_at = ?, error = '', error_code = '',
+           poll_attempts = 0, upstream_error = '',
            upstream_request_id = CASE WHEN ? != '' THEN ? ELSE upstream_request_id END
        WHERE id = ? AND status IN ('submitting', 'queued', 'running', 'needs_attention')`
     )
     .run(upstreamTaskId, upstreamStatus, status, nextPollAt || now, now, requestId, requestId, id);
+  return getVideoJobById(id);
+}
+
+export function scheduleVideoJobCreateRetry(id, { message, nextPollAt, pollAttempts = 1, now = new Date().toISOString() }) {
+  getDatabase()
+    .prepare(
+      `UPDATE video_jobs
+       SET status = 'queued', next_poll_at = ?, poll_attempts = ?, error = ?, error_code = 'create_rate_limited', updated_at = ?
+       WHERE id = ? AND status IN ('submitting', 'queued') AND (upstream_task_id IS NULL OR upstream_task_id = '')`
+    )
+    .run(nextPollAt, Math.max(1, Math.trunc(Number(pollAttempts) || 1)), String(message || ""), now, id);
+  return getVideoJobById(id);
+}
+
+export function listLegacyFailedVideoJobsMissingReason(limit = 5) {
+  const safeLimit = Math.min(Math.max(Math.trunc(Number(limit) || 5), 1), 50);
+  return getDatabase()
+    .prepare(
+      `SELECT * FROM video_jobs
+       WHERE status = 'failed' AND upstream_task_id IS NOT NULL AND upstream_task_id != ''
+         AND (error_code = 'upstream_failed' OR error LIKE '视频生成未完成%')
+       ORDER BY created_at DESC LIMIT ?`
+    )
+    .all(safeLimit);
+}
+
+export function updateFailedJobErrorDetail(id, { code, message, upstreamError = "", upstreamStatus = null, requestId = "", now = new Date().toISOString() }) {
+  getDatabase()
+    .prepare(
+      `UPDATE video_jobs
+       SET error = ?, error_code = ?,
+           upstream_error = CASE WHEN ? != '' THEN ? ELSE upstream_error END,
+           upstream_status = CASE WHEN ? IS NOT NULL AND ? != '' THEN ? ELSE upstream_status END,
+           upstream_request_id = CASE WHEN ? != '' THEN ? ELSE upstream_request_id END,
+           updated_at = ?
+       WHERE id = ? AND status = 'failed'`
+    )
+    .run(
+      String(message || ""),
+      String(code || "upstream_failed"),
+      String(upstreamError || ""),
+      String(upstreamError || ""),
+      upstreamStatus,
+      upstreamStatus,
+      String(upstreamStatus || ""),
+      String(requestId || ""),
+      String(requestId || ""),
+      now,
+      String(id || "")
+    );
   return getVideoJobById(id);
 }
 

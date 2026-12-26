@@ -1728,3 +1728,38 @@
   .video-compare-grid { grid-template-columns: 1fr; }
 }
 
+.video-error-advice {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.09);
+  border: 1px solid rgba(245, 158, 11, 0.25);
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+.video-error-full-details {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #6b7280;
+}
+.video-error-full-details summary {
+  cursor: pointer;
+  user-select: none;
+}
+.video-error-full-details p {
+  margin: 6px 0 0;
+  line-height: 1.6;
+  color: #4b5563;
+  word-break: break-word;
+}
+.video-busy-queue-banner {
+  margin: 10px 0 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #1d4ed8;
+  background: rgba(59, 130, 246, 0.1);
+  border: 1px solid rgba(59, 130, 246, 0.3);
+}

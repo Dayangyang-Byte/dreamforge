@@ -8,6 +8,9 @@ import { pipeline } from "node:stream/promises";
 import { execFileSync } from "node:child_process";
 import {
   attachVideoTask,
+  scheduleVideoJobCreateRetry,
+  listLegacyFailedVideoJobsMissingReason,
+  updateFailedJobErrorDetail,
   createVideoJobWithHold,
   failVideoJobAndRefund,
   getActiveVideoJobForAccount,
@@ -95,6 +98,8 @@ export function buildVideoConfig(env = process.env) {
     downloadRetryMs: Math.trunc(positiveNumber(env.VIDEO_DOWNLOAD_RETRY_MS, 30_000)),
     billingGraceMs: Math.trunc(positiveNumber(env.VIDEO_BILLING_GRACE_MS, 120_000)),
     submitCooldownMs: Math.trunc(positiveNumber(env.VIDEO_SUBMIT_COOLDOWN_MS, 10_000)),
+    createBusyRetryMs: Math.trunc(positiveNumber(env.VIDEO_CREATE_BUSY_RETRY_MS, 30_000)),
+    createBusyMaxWaitMs: Math.trunc(positiveNumber(env.VIDEO_CREATE_BUSY_MAX_WAIT_MS, 10 * 60 * 1000)),
     allowPrivateMediaHosts: env.VIDEO_ALLOW_PRIVATE_MEDIA_HOSTS === "1"
   };
 }
@@ -122,6 +127,8 @@ export function publicVideoConfig(config) {
     inputsV2Enabled: config.inputsV2Enabled,
     pollIntervalMs: config.pollIntervalMs,
     submitCooldownMs: config.submitCooldownMs,
+    createBusyRetryMs: config.createBusyRetryMs,
+    createBusyMaxWaitMs: config.createBusyMaxWaitMs,
     refundPolicy: "提交时预扣积分，生成失败全额退回"
   };
 }
@@ -303,6 +310,9 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
 
   let pollTimer = null;
   let polling = false;
+  let backfillTimer = null;
+  let backfillStarted = false;
+  const backfillSkippedIds = new Set();
   let lastSettleRetryAt = 0;
   const inFlightPolls = new Map();
 
@@ -463,6 +473,59 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
     }
   }
 
+  function busyWaitMinutesLabel() {
+    return Math.max(1, Math.round(Number(config.createBusyMaxWaitMs || 600000) / 60000));
+  }
+
+  function scheduleBusyRetry(currentJob, { upstreamError = "", now = new Date() } = {}) {
+    const row = getVideoJobById(currentJob.id) || currentJob;
+    if (!row || row.upstream_task_id || row.status === "failed" || row.status === "succeeded") return row || currentJob;
+    const createdMs = Date.parse(row.created_at || "") || now.getTime();
+    const elapsedMs = Math.max(0, now.getTime() - createdMs);
+    if (elapsedMs >= config.createBusyMaxWaitMs) {
+      const mins = busyWaitMinutesLabel();
+      const result = failVideoJobAndRefund(row.id, {
+        code: "upstream_rate_limit",
+        message: `生成通道持续繁忙，排队等待超过 ${mins} 分钟仍未排上（未提交上游、未产生上游费用）。本次预扣积分已全额退回。您也可以切换另一档模型重试。`
+      });
+      return result.job;
+    }
+    const attempt = Math.max(1, Number(row.poll_attempts || 0) + 1);
+    const mins = busyWaitMinutesLabel();
+    const nextPollAt = new Date(now.getTime() + config.createBusyRetryMs).toISOString();
+    const message = `当前生成通道繁忙，系统正在自动为您排队重试（第 ${attempt} 次尝试，最长自动排队 ${mins} 分钟）。请勿重复提交，若超时仍未成功将自动全额退回预扣积分。`;
+    return scheduleVideoJobCreateRetry(row.id, {
+      message,
+      nextPollAt,
+      pollAttempts: attempt,
+      now: now.toISOString()
+    });
+  }
+
+  async function retryBusyQueuedJob(sourceJob, { now = new Date() } = {}) {
+    const fresh = getVideoJobById(sourceJob.id);
+    if (!fresh || fresh.status !== "queued" || fresh.upstream_task_id) return fresh || sourceJob;
+    if (fresh.error_code !== "create_rate_limited") return fresh;
+    const createdMs = Date.parse(fresh.created_at || "") || now.getTime();
+    if (now.getTime() - createdMs >= config.createBusyMaxWaitMs) {
+      return scheduleBusyRetry(fresh, { now });
+    }
+    let normalizedInputs = [];
+    try {
+      normalizedInputs = readStoredInputsForJob(fresh);
+    } catch (error) {
+      logger.warn(`[video] busy retry read stored inputs failed for ${fresh.id}: ${error?.message || error}`);
+    }
+    if (!normalizedInputs.length) {
+      const result = failVideoJobAndRefund(fresh.id, {
+        code: "source_material_missing",
+        message: "自动重试时本地素材已失效，未能提交生成任务。本次预扣积分已全额退回。请重新上传素材后提交。"
+      });
+      return result.job;
+    }
+    return upstreamCreate(fresh, normalizedInputs);
+  }
+
   async function upstreamCreate(job, inputs) {
     const model = Object.values(config.models).find((item) => item.id === job.model);
     if (!model) throw new Error("Unknown video model");
@@ -535,6 +598,11 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
     if (!response.ok) {
       const status = Number(response.status || 0);
       const rawErr = extractUpstreamError(payload);
+      if (status === 429) {
+        logger.warn(`[video] create HTTP 429 for ${job.id}, auto-queue retry: ${rawErr} reqId=${createReqId || "-"}`);
+        updateVideoJobUpstreamMeta(job.id, { requestId: createReqId, upstreamError: rawErr || "HTTP 429" });
+        return scheduleBusyRetry(getVideoJobById(job.id) || job, { upstreamError: rawErr || "HTTP 429", now: new Date() });
+      }
       if (status === 408 || status >= 500) {
         logger.warn(`[video] create uncertain HTTP ${status} for ${job.id}: ${rawErr} reqId=${createReqId || "-"}`);
         updateVideoJobUpstreamMeta(job.id, { requestId: createReqId, upstreamError: rawErr || `HTTP ${status}` });
@@ -548,7 +616,7 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
       let userMessage = info.userMessage;
       if (status === 401 || status === 403) {
         info = { ...info, code: "upstream_auth", categoryLabel: "通道鉴权失败" };
-        userMessage = "视频通道密钥鉴权未通过，未创建上游任务，预扣积分已全额退回，请联系管理员";
+        userMessage = "视频生成通道正在进行临时维护，本次未创建任务、未产生上游费用。本次预扣积分已全额退回。请稍后再试或联系客服。";
       } else if (status === 404) {
         info = { ...info, code: "upstream_not_found", categoryLabel: "接口或模型不存在" };
         userMessage = "视频接口或模型在上游不存在，未创建任务，预扣积分已全额退回";
@@ -1109,6 +1177,9 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
 
     if (["needs_attention", "uncertain"].includes(job.status) && !job.upstream_task_id) return job;
     if (!manual && job.next_poll_at && job.next_poll_at > now.toISOString()) return job;
+    if (job.status === "queued" && !job.upstream_task_id && job.error_code === "create_rate_limited") {
+      return retryBusyQueuedJob(job, { now });
+    }
     if (!job.upstream_task_id) {
       return markVideoJobUncertain(job.id, {
         code: "missing_task_id",
@@ -1288,6 +1359,14 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
     }, config.pollIntervalMs);
     pollTimer.unref?.();
     pollDueJobs().catch((error) => logger.warn(`[video] initial poll failed: ${error?.message || error}`));
+    if (!backfillStarted) {
+      backfillStarted = true;
+      const runBackfill = () => backfillLegacyFailedReasons({ limit: 5 }).catch((error) => logger.warn(`[video] backfill tick failed: ${error?.message || error}`));
+      backfillTimer = setInterval(runBackfill, 60_000);
+      backfillTimer.unref?.();
+      const initialBackfill = setTimeout(runBackfill, 3000);
+      initialBackfill.unref?.();
+    }
   }
 
   function stopPoller() {
@@ -1295,6 +1374,11 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    if (backfillTimer) {
+      clearInterval(backfillTimer);
+      backfillTimer = null;
+    }
+    backfillStarted = false;
   }
 
   async function listJobs(account, limit) {
@@ -1329,6 +1413,9 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
         code: "submit_result_uncertain",
         message: "提交结果待核对（尚未取得上游任务编号），预扣积分暂时保留"
       });
+    }
+    if (!job.upstream_task_id && job.status === "queued" && job.error_code === "create_rate_limited") {
+      return retryBusyQueuedJob(job, { now: new Date() });
     }
     if (!job.upstream_task_id && !job.remote_video_url) {
       throw new VideoServiceError(409, "该任务还没有上游任务编号，可在上方「查上游」输入上游编号核对，或点「退款」退回预扣积分", "NO_UPSTREAM_TASK");
@@ -1571,6 +1658,43 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
     return getActiveVideoJobForAccount(account);
   }
 
+  async function backfillLegacyFailedReasons({ limit = 5 } = {}) {
+    if (!config.enabled) return { checked: 0, updated: 0 };
+    const candidates = listLegacyFailedVideoJobsMissingReason(limit).filter((row) => !backfillSkippedIds.has(row.id));
+    let updated = 0;
+    for (const row of candidates) {
+      try {
+        const { response, payload } = await fetchUpstreamTask(row.upstream_task_id);
+        const st = extractStatus(payload);
+        const rawErr = extractUpstreamError(payload);
+        const reqId = extractRequestIdFromHeaders(response.headers) || extractPayloadRequestId(payload) || row.upstream_request_id || "";
+        const httpStatus = response.ok ? 0 : Number(response?.status || 0);
+        if (!response.ok && !rawErr) {
+          backfillSkippedIds.add(row.id);
+          continue;
+        }
+        const isFailed = !response.ok || FAILED_STATUSES.has(st) || Boolean(rawErr);
+        if (isFailed) {
+          const info = classifyUpstreamFailure(rawErr || "上游任务未成功完成", httpStatus, reqId);
+          updateFailedJobErrorDetail(row.id, {
+            code: info.code,
+            message: info.userMessage,
+            upstreamError: info.upstreamError || rawErr || "上游任务未成功完成",
+            upstreamStatus: st || row.upstream_status || "",
+            requestId: info.upstreamRequestId || reqId
+          });
+          updated += 1;
+        } else {
+          backfillSkippedIds.add(row.id);
+          logger.warn(`[video] backfill found legacy failed job ${row.id} upstream status=${st || "unknown"} (not failed), left untouched for admin review`);
+        }
+      } catch (error) {
+        logger.warn(`[video] backfill lookup failed for ${row.id}: ${error?.message || error}`);
+      }
+    }
+    return { checked: candidates.length, updated };
+  }
+
   return {
     config,
     directories: { videoRoot, framesDir, videosDir, tempDir, inputsDir },
@@ -1591,6 +1715,7 @@ export function createVideoService({ runtimeDir, env = process.env, fetchImpl = 
     userRerunJob,
     adminLookupUpstream: lookupVideoJobUpstream,
     recoverVideoJob,
-    adminBatchJobs
+    adminBatchJobs,
+    backfillLegacyFailedReasons
   };
 }

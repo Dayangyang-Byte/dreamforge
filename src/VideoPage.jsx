@@ -395,6 +395,56 @@ function prepareFrame(file, maxFrameBytes) {
   });
 }
 
+function failureBriefForJob(job, language) {
+  if (!job) return { brief: "生成未完成", advice: "" };
+  const code = String(job.errorCode || "");
+  const raw = String(job.error || "");
+  const isZh = language !== "en";
+  if (code === "create_rate_limited") {
+    return {
+      brief: isZh ? "通道繁忙，系统正在自动排队重试" : "Channel busy — auto-retrying",
+      advice: isZh ? "请勿重复提交，排队超时未成功会自动全额退回积分。" : "Please do not resubmit; a timeout refunds automatically."
+    };
+  }
+  if (code === "upstream_copyright" || /版权|copyright/i.test(raw)) {
+    return {
+      brief: isZh ? "因涉及受版权保护的作品元素未通过审核" : "Flagged for copyrighted characters or visual elements",
+      advice: isZh
+        ? "建议：换用原创参考图，或把作品名、角色名改为发色、服装、画风等外观描述后再试。"
+        : "Tip: use an original reference image or describe hair color, outfit, and art style instead of character names."
+    };
+  }
+  if (code === "upstream_portrait" || /真人肖像/.test(raw)) {
+    return {
+      brief: isZh ? "因参考素材涉及真人肖像限制未通过审核" : "Blocked by real-person portrait restrictions",
+      advice: isZh ? "建议：换用插画、动漫类原创参考图后重试。" : "Tip: switch to an original illustration or anime-style reference image."
+    };
+  }
+  if (code === "upstream_content_policy" || /内容安全|敏感|安全审核/.test(raw)) {
+    return {
+      brief: isZh ? "因提示词或参考图中的敏感元素未通过内容安全审核" : "Flagged by content safety review",
+      advice: isZh ? "建议：调整画面描述、去掉敏感指向，或换一张更干净的参考图重试。" : "Tip: adjust the prompt or use a different reference image."
+    };
+  }
+  if (code === "upstream_quota" || code === "upstream_rate_limit" || /通道繁忙|排队超时|触发限流/.test(raw)) {
+    return {
+      brief: isZh ? "通道繁忙或排队超时未完成出片" : "Generation channel busy or timed out in queue",
+      advice: isZh ? "建议：稍等片刻重新提交，或切换另一档模型试试。" : "Tip: try again shortly or switch to another model."
+    };
+  }
+  if (code === "upstream_rejected" || code === "INVALID_FRAME" || code === "FRAME_TOO_LARGE" || /参数或参考素材|尺寸、比例/.test(raw)) {
+    return {
+      brief: isZh ? "图片参数或素材规格与所选模型要求不符" : "Image parameters or specs not supported by this model",
+      advice: isZh ? "建议：换用常规比例的清晰 JPG/PNG 图片，并适当减少参考图数量后重试。" : "Tip: use standard-aspect JPG/PNG images and fewer reference images."
+    };
+  }
+  const clean = raw.replace(/[。\s]*本次预扣积分已全额退回。?$/g, "").replace(/\s+/g, " ").trim();
+  return {
+    brief: clean ? (clean.length > 56 ? `${clean.slice(0, 56)}…` : clean) : (isZh ? "本次生成未完成" : "Generation failed"),
+    advice: isZh ? "可点击右侧「改提示词/素材」微调后重试，或直接重跑（重新计费）。" : "Edit your prompt or material, or rerun."
+  };
+}
+
 function localizeJobError(job, language, copy) {
   if (!job) return "";
   if (language === "en") {
@@ -1324,6 +1374,9 @@ export default function VideoPage({
                 <div><strong>{copy.stepSaving}</strong><small>{job?.resolution ? String(job.resolution).toUpperCase() : "720P"} · {jobDuration} {copy.seconds} MP4</small></div>
               </div>
               <div className="video-progress-track"><i style={{ width: `${Math.min(100, Math.max(18, job?.status === "saving" ? 88 : job?.status === "running" ? 58 : jobConfirming ? 42 : 22))}%` }} /></div>
+              {job?.errorCode === "create_rate_limited" ? (
+                <p className="video-busy-queue-banner">{localizeJobError(job, language, copy)}</p>
+              ) : null}
               <p className="video-preview-note">
                 {jobConfirming ? copy.confirmingHint : copy.runningNote.replace("{cost}", String(jobCost))}
               </p>
@@ -1352,8 +1405,13 @@ export default function VideoPage({
 
           {job?.status === "failed" ? (
             <div className="video-error-panel">
-              <p className="video-refund-status-line">{job.refunded ? (language === "zh" ? "本次预扣积分已全额退回。" : "The credits on hold for this attempt have been fully refunded.") : copy.pendingRefundNote}</p>
-              <p className="video-error-reason">{copy.errorDetail.replace("{reason}", String(localizeJobError(job, language, copy) || "").replace(/[。\s]*本次预扣积分已全额退回。?$/g, ""))}</p>
+              <p className="video-refund-status-line">{job.refunded ? (language === "zh" ? "本次预扣积分已全额退回" : "The credits on hold for this attempt have been fully refunded") : copy.pendingRefundNote}</p>
+              <p className="video-error-reason">{language === "zh" ? `失败原因：${failureBriefForJob(job, language).brief}` : `Reason: ${failureBriefForJob(job, language).brief}`}</p>
+              {failureBriefForJob(job, language).advice ? <p className="video-error-advice">{failureBriefForJob(job, language).advice}</p> : null}
+              <details className="video-error-full-details">
+                <summary>{language === "zh" ? "查看详细说明" : "Full details"}</summary>
+                <p>{localizeJobError(job, language, copy)}</p>
+              </details>
               <div className="video-error-actions">
                 <button type="button" className="video-btn is-primary" onClick={() => openRerunModal(job)} disabled={rerunning || !user}>
                   <RefreshCw size={16} /> {language === "zh" ? `一键重跑（按新任务计费）` : "Rerun task"}
@@ -1420,7 +1478,7 @@ export default function VideoPage({
                       </a>
                     ) : null}
                     {item.status === "failed" ? (
-                      <small className="video-history-error" title={item.error || ""}>{item.refunded ? "已全额退积分" : ""} · {String(item.error || "生成未完成").slice(0, 42)}</small>
+                      <small className="video-history-error" title={item.error || failureBriefForJob(item, language).brief}>{item.refunded ? "已全额退款 · " : ""}{failureBriefForJob(item, language).brief}</small>
                     ) : null}
                   </div>
                 </article>

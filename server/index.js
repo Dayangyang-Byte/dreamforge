@@ -332,6 +332,18 @@ app.get("/api/admin/video-jobs", async (req, res) => {
   }
 });
 
+app.post("/api/admin/video-jobs/backfill-errors", async (req, res) => {
+  try {
+    requireAdmin(req);
+    req.auditAction = "admin_backfill_video_errors";
+    const result = await videoService.backfillLegacyFailedReasons({ limit: req.body?.limit || 30 });
+    req.auditDetail = { checked: result.checked, updated: result.updated };
+    res.json({ ok: true, ...result });
+  } catch (error) {
+    res.status(error instanceof VideoServiceError ? error.status : 500).json({ error: error.message || "回填失败原因失败" });
+  }
+});
+
 app.post("/api/admin/video-jobs/:id/resolve", async (req, res) => {
   try {
     requireAdmin(req);
