@@ -16,6 +16,7 @@ import {
   Upload,
   X
 } from "lucide-react";
+import { checkCopyrightPrompt } from "../server/video-guard.js";
 
 const ACTIVE_STATUSES = new Set([
   "reserved",
@@ -322,7 +323,7 @@ function estimateVideoCredits(config, modelId, duration, referenceDurationSec = 
   const unitPrice = Number(config?.videoTokenPrices?.[modelId] || 0);
   if (!unitPrice) return { tokens: 0, credits: Math.ceil(Number(config?.creditPerSecond || 5) * Number(duration || 5)) };
   const seconds = Math.max(0, Number(duration) || 0) + Math.max(0, Number(referenceDurationSec) || 0);
-  const tokens = Math.ceil((seconds * 1280 * 720 * 24) / 1024);
+  const tokens = Math.ceil(((seconds * 24) + 1) * 1280 * 720 / 1024);
   const credits = Math.ceil(
     (tokens * (1 + Number(config?.videoEstimateBufferRate || 0)) * unitPrice * (1 + Number(config?.videoMarkupRate || 0))) /
       Number(config?.creditCnyRate || 0.1)
@@ -426,6 +427,12 @@ export default function VideoPage({
   const [frameError, setFrameError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
+  const [repeatConfirm, setRepeatConfirm] = useState(null);
+  const [repeatChecked, setRepeatChecked] = useState(false);
+  const [cooldownUntil, setCooldownUntil] = useState(0);
+  const [cooldownNow, setCooldownNow] = useState(() => Date.now());
+  const [rerunModal, setRerunModal] = useState(null);
+  const [rerunning, setRerunning] = useState(false);
   const [job, setJob] = useState(null);
   const [historyJobs, setHistoryJobs] = useState([]);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -460,6 +467,20 @@ export default function VideoPage({
   const referenceDurationSec = referenceVideos.reduce((sum, item) => sum + Number(item.durationSec || 0), 0);
   const videoEstimate = estimateVideoCredits(config, modelId, duration, referenceDurationSec);
   const cost = videoEstimate.credits;
+  const copyrightCheck = useMemo(() => checkCopyrightPrompt(prompt), [prompt]);
+  const copyrightBlocked = Boolean(prompt.trim()) && !copyrightCheck.ok;
+  const cooldownRemainingSec = Math.max(0, Math.ceil((cooldownUntil - cooldownNow) / 1000));
+
+  useEffect(() => {
+    if (!cooldownUntil || cooldownUntil <= Date.now()) return undefined;
+    setCooldownNow(Date.now());
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setCooldownNow(now);
+      if (now >= cooldownUntil) window.clearInterval(timer);
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [cooldownUntil]);
   const estimatedCny = Number((cost * creditCnyRate).toFixed(2));
   const hasTokenPricing = Boolean(Number(config?.videoTokenPrices?.[modelId] || 0));
   const fiveSecCredits = estimateVideoCredits(config, modelId, 5, referenceDurationSec).credits;
@@ -767,6 +788,10 @@ export default function VideoPage({
 
   async function handleSubmit(event) {
     event?.preventDefault?.();
+    await performSubmit({});
+  }
+
+  async function performSubmit({ confirmedBaseJobId = "", forceRepeat = false, freshIdempotency = false } = {}) {
     if (submitting || isActive) return;
     if (!token) {
       setSubmitError(copy.needLogin);
@@ -780,6 +805,10 @@ export default function VideoPage({
     const cleanPrompt = prompt.trim();
     if (!frameDataUrl) {
       setSubmitError(copy.needFrame);
+      return;
+    }
+    if (copyrightBlocked) {
+      setSubmitError(copyrightCheck.message);
       return;
     }
     const imageInputs = [
@@ -800,7 +829,7 @@ export default function VideoPage({
       return;
     }
     const signature = JSON.stringify([modelId, duration, cleanPrompt, imageInputs, referenceVideos]);
-    if (!idempotencyRef.current.key || idempotencyRef.current.signature !== signature) {
+    if (freshIdempotency || !idempotencyRef.current.key || idempotencyRef.current.signature !== signature) {
       idempotencyRef.current = { key: makeIdempotencyKey(), signature };
     }
     setSubmitting(true);
@@ -819,18 +848,39 @@ export default function VideoPage({
           prompt: cleanPrompt,
           images: imageInputs,
           videos: referenceVideos.map((item) => ({ dataUrl: item.dataUrl })),
-          frameDataUrl
+          frameDataUrl,
+          confirmedBaseJobId: confirmedBaseJobId || undefined,
+          forceRepeat: Boolean(forceRepeat) || undefined
         })
       });
       const data = await readJson(response);
       if (!response.ok) {
+        if (data.code === "DUPLICATE_VIDEO_REQUEST" || data.code === "MATERIAL_CONFIRM_REQUIRED") {
+          setRepeatChecked(false);
+          setRepeatConfirm({
+            code: data.code,
+            message: data.error,
+            previousJob: data.previousJob || null,
+            similarity: Number(data.similarity || 0),
+            imagesSame: data.imagesSame !== false
+          });
+          return;
+        }
         if (data.activeJob) setJob(data.activeJob);
+        if (data.code === "SUBMIT_COOLDOWN") {
+          const ms = Number(data.retryAfterMs || (data.details?.retryAfterMs) || 8000);
+          setCooldownUntil(Date.now() + Math.min(Math.max(ms, 1000), 15000));
+          reloadJobs();
+          onCreditsChanged?.();
+        }
         if (data.code === "INSUFFICIENT_CREDITS") onCreditsChanged?.();
         let message = data.error || copy.unknownError;
         if (language === "en" && data.code && ERROR_MESSAGES_EN[data.code]) message = ERROR_MESSAGES_EN[data.code];
         throw new Error(message);
       }
       if (!data.job) throw new Error(copy.unknownError);
+      setRepeatConfirm(null);
+      setCooldownUntil(0);
       idempotencyRef.current = { key: "", signature: "" };
       setJob(data.job);
       onCreditsChanged?.();
@@ -839,6 +889,54 @@ export default function VideoPage({
       setSubmitError(error?.message || copy.unknownError);
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function confirmRepeatSubmit() {
+    if (!repeatConfirm || !repeatChecked || submitting) return;
+    const isDuplicate = repeatConfirm.code === "DUPLICATE_VIDEO_REQUEST";
+    await performSubmit({
+      confirmedBaseJobId: isDuplicate ? "" : String(repeatConfirm.previousJob?.id || ""),
+      forceRepeat: isDuplicate,
+      freshIdempotency: isDuplicate
+    });
+  }
+
+  function openRerunModal(targetJob) {
+    if (!targetJob || rerunning) return;
+    setSubmitError("");
+    const item = targetJob;
+    const refSec = item.referenceDurationSec ? Number(item.referenceDurationSec) : 0;
+    const estimated = item.creditCost && Number(item.creditCost) > 0
+      ? Number(item.creditCost)
+      : estimateVideoCredits(config, item.model || modelId, Number(item.duration) || 5, refSec).credits;
+    setRerunModal({ job: item, estimated });
+  }
+
+  async function confirmRerunJob() {
+    if (!rerunModal?.job?.id || rerunning || !token) return;
+    setRerunning(true);
+    setSubmitError("");
+    try {
+      const response = await fetch(`${apiBase}/api/video/jobs/${encodeURIComponent(rerunModal.job.id)}/rerun`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: "{}"
+      });
+      const data = await readJson(response);
+      if (!response.ok) {
+        if (data.activeJob) setJob(data.activeJob);
+        throw new Error(data.error || copy.unknownError);
+      }
+      setRerunModal(null);
+      if (data.job) setJob(data.job);
+      onCreditsChanged?.();
+      reloadJobs();
+    } catch (error) {
+      setSubmitError(error?.message || copy.unknownError);
+      setRerunModal(null);
+    } finally {
+      setRerunning(false);
     }
   }
 
@@ -1048,6 +1146,16 @@ export default function VideoPage({
               <b className={promptTooLong ? "is-over" : ""}>{promptLength} / {maxPromptLength} {copy.promptCount}</b>
             </div>
           </div>
+          {copyrightBlocked ? (
+            <div className="video-copyright-warn" role="alert">
+              <AlertTriangle size={16} />
+              <div>
+                <strong>提示词含高风险版权词，已暂停提交，避免被上游版权审核拦截</strong>
+                <p>{copyrightCheck.message}</p>
+              </div>
+            </div>
+          ) : null}
+
           <div className="video-tip-chips">
             {copy.tips.map((tip) => (
               <button type="button" key={tip} onClick={() => applyTip(tip)} disabled={isActive || submitting}>{tip}</button>
@@ -1129,10 +1237,20 @@ export default function VideoPage({
             <button
               type="submit"
               className="video-submit-button"
-              disabled={submitting || isActive || !config?.enabled || frameBusy}
+              disabled={submitting || isActive || !config?.enabled || frameBusy || copyrightBlocked || cooldownRemainingSec > 0}
             >
               {submitting ? <Loader2 size={18} className="video-spin" /> : <Sparkles size={18} />}
-              {submitting ? copy.submitting : isActive ? copy.runningTitle : config && !config.enabled ? copy.disabled : copy.submit}
+              {submitting
+                ? copy.submitting
+                : isActive
+                  ? copy.runningTitle
+                  : config && !config.enabled
+                    ? copy.disabled
+                    : copyrightBlocked
+                      ? (language === "zh" ? "请先去掉版权风险词" : "Revise copyright terms")
+                      : cooldownRemainingSec > 0
+                        ? (language === "zh" ? `请 ${cooldownRemainingSec} 秒后重试` : `Retry in ${cooldownRemainingSec}s`)
+                        : copy.submit}
               {!submitting && !isActive && config?.enabled ? <span className="video-button-cost"><Coins size={12} /> {cost}</span> : null}
             </button>
           </div>
@@ -1185,8 +1303,8 @@ export default function VideoPage({
             {job?.status === "failed" && (
               <div className="video-preview-overlay is-error">
                 <span className="video-play-orb"><AlertTriangle size={26} /></span>
-                <strong>{copy.errorTitle}</strong>
-                <p>{job.refunded ? copy.refundedNote : copy.pendingRefundNote}</p>
+                <strong>{job.refunded ? (language === "zh" ? "本次预扣积分已全额退回" : "Fully refunded") : copy.errorTitle}</strong>
+                <p>{job.refunded ? `${jobCost} ${language === "zh" ? "积分已退回账户余额" : "credits returned to balance"}` : copy.pendingRefundNote}</p>
               </div>
             )}
           </div>
@@ -1234,10 +1352,25 @@ export default function VideoPage({
 
           {job?.status === "failed" ? (
             <div className="video-error-panel">
-              <p>{job.refunded ? copy.refundDetail.replace("{cost}", String(jobCost)) : copy.pendingRefundNote}</p>
-              <p className="video-error-reason">{copy.errorDetail.replace("{reason}", localizeJobError(job, language, copy))}</p>
-              <button type="button" className="video-btn is-primary" onClick={resetForNewGeneration} disabled={!frameDataUrl || !prompt.trim()}>
-                <RefreshCw size={16} /> {copy.retry}
+              <p className="video-refund-status-line">{job.refunded ? (language === "zh" ? "本次预扣积分已全额退回。" : "The credits on hold for this attempt have been fully refunded.") : copy.pendingRefundNote}</p>
+              <p className="video-error-reason">{copy.errorDetail.replace("{reason}", String(localizeJobError(job, language, copy) || "").replace(/[。\s]*本次预扣积分已全额退回。?$/g, ""))}</p>
+              <div className="video-error-actions">
+                <button type="button" className="video-btn is-primary" onClick={() => openRerunModal(job)} disabled={rerunning || !user}>
+                  <RefreshCw size={16} /> {language === "zh" ? `一键重跑（按新任务计费）` : "Rerun task"}
+                </button>
+                <button type="button" className="video-btn" onClick={resetForNewGeneration} disabled={!frameDataUrl || !prompt.trim()}>
+                  {language === "zh" ? "改提示词/素材" : "Edit prompt"}
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          {job && ["needs_attention", "uncertain"].includes(job.status) ? (
+            <div className="video-hang-panel">
+              <p>{localizeJobError(job, language, copy)}</p>
+              <p className="video-hang-note">{language === "zh" ? "后台正在每 30 秒自动重试查询，请无需反复刷新；若不想继续等待，可放弃原任务并重跑（原单预扣全额退回，新单重新计费）。如上游已出片则直接取回，不重复扣费。" : "We keep checking upstream every 30s. You can also abandon and rerun."}</p>
+              <button type="button" className="video-btn is-primary" onClick={() => openRerunModal(job)} disabled={rerunning}>
+                <RefreshCw size={16} /> {language === "zh" ? "不等了，取消原单并重跑" : "Cancel & rerun"}
               </button>
             </div>
           ) : null}
@@ -1286,6 +1419,9 @@ export default function VideoPage({
                         <Download size={13} /> {copy.download}
                       </a>
                     ) : null}
+                    {item.status === "failed" ? (
+                      <small className="video-history-error" title={item.error || ""}>{item.refunded ? "已全额退积分" : ""} · {String(item.error || "生成未完成").slice(0, 42)}</small>
+                    ) : null}
                   </div>
                 </article>
               );
@@ -1295,6 +1431,81 @@ export default function VideoPage({
           <p className="video-history-empty">{copy.historyEmpty}</p>
         ) : null}
       </section>
+
+      {repeatConfirm ? (
+        <div className="video-modal-backdrop" onClick={() => !submitting && setRepeatConfirm(null)}>
+          <div className="video-modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div className="video-modal-head">
+              <h3>{repeatConfirm.code === "DUPLICATE_VIDEO_REQUEST" ? "重复提交确认" : "首帧/素材确认"}</h3>
+              <button type="button" aria-label="关闭" onClick={() => setRepeatConfirm(null)} disabled={submitting}><X size={18} /></button>
+            </div>
+            <p className="video-modal-desc">{repeatConfirm.message}</p>
+            <p className="video-modal-sim">提示词相似度：<strong>{Math.round((repeatConfirm.similarity || 0) * 100)}%</strong> · {repeatConfirm.imagesSame ? "首帧与参考素材与上一笔完全一致" : "首帧或参考图与上一笔不同，请核对是否换对素材"}</p>
+            <div className="video-compare-grid">
+              <div className="video-compare-box">
+                <strong>上一笔提交（{formatJobDate(repeatConfirm.previousJob?.createdAt) || "刚刚"}）</strong>
+                {repeatConfirm.previousJob?.frameUrl ? <img src={absoluteMedia(repeatConfirm.previousJob.frameUrl, apiBase)} alt="上一笔首帧" /> : null}
+                <p>{repeatConfirm.previousJob?.prompt || ""}</p>
+                <small>原任务编号：{repeatConfirm.previousJob?.id || "-"}</small>
+              </div>
+              <div className="video-compare-box">
+                <strong>本次准备提交</strong>
+                {frameDataUrl ? <img src={frameDataUrl} alt="本次首帧" /> : null}
+                <p>{prompt.trim()}</p>
+                <small>参考图：{referenceImages.length + (lastFrame ? 1 : 0)} 张（不含首帧） · 参考视频：{referenceVideos.length} 段</small>
+              </div>
+            </div>
+            <label className="video-modal-check">
+              <input type="checkbox" checked={repeatChecked} onChange={(e) => setRepeatChecked(e.target.checked)} disabled={submitting} />
+              <span>
+                {repeatConfirm.code === "DUPLICATE_VIDEO_REQUEST"
+                  ? `我确认素材与提示词无误，愿意再付 ${cost} 积分重复生成一条`
+                  : "我已核对上方对比图，确认本次使用的首帧/参考素材正确"}
+              </span>
+            </label>
+            <div className="video-modal-actions">
+              <button type="button" className="video-btn" onClick={() => setRepeatConfirm(null)} disabled={submitting}>返回修改</button>
+              <button type="button" className="video-btn is-primary" onClick={confirmRepeatSubmit} disabled={!repeatChecked || submitting}>
+                {submitting ? <Loader2 size={15} className="video-spin" /> : null} 确认提交（预扣 {cost} 积分）
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {rerunModal ? (
+        <div className="video-modal-backdrop" onClick={() => !rerunning && setRerunModal(null)}>
+          <div className="video-modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div className="video-modal-head">
+              <h3>一键重跑确认</h3>
+              <button type="button" aria-label="关闭" onClick={() => setRerunModal(null)} disabled={rerunning}><X size={18} /></button>
+            </div>
+            {rerunModal.job.refunded ? (
+              <p className="video-modal-refund-ok">原任务积分状态：{rerunModal.job.creditCost ? "预扣积分已退回，本次重跑将重新计费。" : "原单为 0 积分任务，本次重跑按重算后预估积分计费。"}</p>
+            ) : (
+              <p className="video-modal-refund-warn">原任务积分尚未退回：确认重跑时，系统会先取消原任务并全额退回原预扣积分，再按新任务重新预扣。若查询到上游其实已经出片，会直接为你取回成片，不再扣钱。</p>
+            )}
+            <div className="video-compare-grid">
+              <div className="video-compare-box">
+                <strong>将重跑的素材与提示词</strong>
+                {rerunModal.job.frameUrl ? <img src={absoluteMedia(rerunModal.job.frameUrl, apiBase)} alt="首帧" /> : null}
+                <p>{rerunModal.job.prompt}</p>
+              </div>
+              <div className="video-compare-box">
+                <strong>新任务费用预估</strong>
+                <p style={{ fontSize: 24, fontWeight: 800, marginTop: 16 }}>{rerunModal.estimated} 积分</p>
+                <small>模型：{rerunModal.job.model === "mini" ? "Mini" : "Fast"} · {rerunModal.job.duration || 5} 秒 · 720P。按新任务标准预扣，生成失败仍全额退回。若余额不足将提示充值。</small>
+              </div>
+            </div>
+            <div className="video-modal-actions">
+              <button type="button" className="video-btn" onClick={() => setRerunModal(null)} disabled={rerunning}>再等等</button>
+              <button type="button" className="video-btn is-primary" onClick={confirmRerunJob} disabled={rerunning}>
+                {rerunning ? <Loader2 size={15} className="video-spin" /> : null} 确认重跑（预扣约 {rerunModal.estimated} 积分）
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       <section className="video-policy-row" aria-label={copy.policyTitle}>
         {policies.map(([title, description], index) => (

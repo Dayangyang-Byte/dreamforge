@@ -17,8 +17,17 @@ export function AdminApp() {
   const [videoTotal, setVideoTotal] = useState(0);
   const [videoSearch, setVideoSearch] = useState("");
   const [videoStatusFilter, setVideoStatusFilter] = useState("all");
+  const [videoReasonFilter, setVideoReasonFilter] = useState("all");
   const [videoAction, setVideoAction] = useState({});
-  const videoQueryRef = useRef({ search: "", status: "all" });
+  const [selectedVideoIds, setSelectedVideoIds] = useState([]);
+  const [videoNotice, setVideoNotice] = useState("");
+  const [lookupInput, setLookupInput] = useState("");
+  const [lookupModal, setLookupModal] = useState(null);
+  const [lookupBusy, setLookupBusy] = useState(false);
+  const [rerunModal, setRerunModal] = useState(null);
+  const [batchBusy, setBatchBusy] = useState("");
+  const [batchModal, setBatchModal] = useState(null);
+  const videoQueryRef = useRef({ search: "", status: "all", reason: "all" });
   const [codes, setCodes] = useState([]);
   const [logs, setLogs] = useState([]);
   const [reports, setReports] = useState([]);
@@ -61,8 +70,8 @@ export function AdminApp() {
   const [creditAdjustmentSaving, setCreditAdjustmentSaving] = useState(false);
 
   useEffect(() => {
-    videoQueryRef.current = { search: videoSearch, status: videoStatusFilter };
-  }, [videoSearch, videoStatusFilter]);
+    videoQueryRef.current = { search: videoSearch, status: videoStatusFilter, reason: videoReasonFilter };
+  }, [videoSearch, videoStatusFilter, videoReasonFilter]);
 
   useEffect(() => {
     if (token) refreshAll(token);
@@ -70,13 +79,13 @@ export function AdminApp() {
 
   useEffect(() => {
     if (!token || tab !== "video") return undefined;
-    const filter = { search: videoSearch, status: videoStatusFilter };
+    const filter = { search: videoSearch, status: videoStatusFilter, reason: videoReasonFilter };
     videoQueryRef.current = filter;
     const timer = window.setTimeout(() => {
       loadVideoJobs(token, filter).catch((err) => setError(err.message));
     }, 220);
     return () => window.clearTimeout(timer);
-  }, [token, tab, videoSearch, videoStatusFilter]);
+  }, [token, tab, videoSearch, videoStatusFilter, videoReasonFilter]);
 
   useEffect(() => {
     if (!token) return undefined;
@@ -158,6 +167,7 @@ export function AdminApp() {
       const videoFilter = videoQueryRef.current || {};
       if (String(videoFilter.search || "").trim()) videoParams.set("search", String(videoFilter.search).trim());
       if (videoFilter.status && videoFilter.status !== "all") videoParams.set("status", videoFilter.status);
+      if (videoFilter.reason && videoFilter.reason !== "all") videoParams.set("reason", videoFilter.reason);
       const [overviewData, usersData, historyData, videoData, codesData, requestsData, rechargeData, apiData, announcementData] = await Promise.all([
         adminFetch("/api/admin/overview", {}, authToken),
         adminFetch("/api/admin/users", {}, authToken),
@@ -199,6 +209,121 @@ export function AdminApp() {
     } finally {
       if (!options.silent) setLoading(false);
     }
+  }
+
+  function renderLookupModal() {
+    const { title, lookup, actionError } = lookupModal;
+    const local = lookup?.local;
+    const up = lookup?.upstream;
+    return (
+      <div className="video-admin-modal-backdrop" onClick={() => setLookupModal(null)}>
+        <div className="video-admin-modal" onClick={(e) => e.stopPropagation()}>
+          <div className="video-admin-modal-head">
+            <h3>{title}</h3>
+            <button type="button" onClick={() => setLookupModal(null)}>关闭</button>
+          </div>
+          {actionError ? <div className="admin-alert">{actionError}</div> : null}
+          {!lookup && !actionError ? <p>正在查询上游…</p> : null}
+          {lookup ? (
+            <>
+              {lookup.discrepancy ? <div className="video-lookup-verdict">{lookup.discrepancy}</div> : null}
+              <table className="video-lookup-table">
+                <thead><tr><th style={{ width: 130 }}>对比项</th><th>本地记录</th><th>上游真实返回</th></tr></thead>
+                <tbody>
+                  <tr><td>状态</td><td><strong>{local ? videoStatusLabel(local.status) : "本地无此任务"}</strong>{local?.status ? ` (${local.status})` : ""}</td><td><strong>{lookup.httpStatus !== 200 ? `HTTP ${lookup.httpStatus}` : (up?.status || "-")}</strong></td></tr>
+                  <tr><td>计费/结算状态</td><td>{local ? (local.refunded ? "已全额退积分" : local.settledCredits !== null && local.settledCredits !== undefined ? `已结算扣 ${local.settledCredits} 积分` : `预扣保留 ${local.creditCost} 积分`) : "-"}</td><td>billing_status = {up?.billingStatus || "未返回"}{up?.progress !== null && up?.progress !== undefined ? ` · progress=${up.progress}%` : ""}</td></tr>
+                  <tr><td>Token 用量</td><td>{local?.usageTokens ?? "尚未结算"}</td><td>{up?.usageTokens ?? "上游未返回"}</td></tr>
+                  <tr><td>失败原因 / 原始报错</td><td className="is-wrap">{local?.error || "无"}{local?.errorCode ? ` (${local.errorCode})` : ""}</td><td className="is-wrap is-err">{up?.error || "无"}{up?.categoryLabel ? ` 【${up.categoryLabel}】` : ""}</td></tr>
+                  <tr><td>Request ID</td><td className="is-wrap">{lookup.local ? lookup.local.upstreamTaskId : "-"}<br /><small>本地任务：{local?.id || "无"} · 账号：{local?.account || "-"}</small></td><td className="is-wrap"><strong>{up?.requestId || "上游响应未带"}</strong><br /><small>上游任务号：{lookup.upstreamTaskId}</small></td></tr>
+                  <tr><td>成片地址</td><td className="is-wrap">{local?.videoUrl ? <a href={local.videoUrl} target="_blank" rel="noreferrer">{local.videoUrl}</a> : "本地无成片文件"}</td><td className="is-wrap">{up?.videoUrl ? <a href={up.videoUrl} target="_blank" rel="noreferrer">{up.videoUrl}</a> : lookup.httpStatus === 200 ? "上游 content 接口可取（未直接给出 URL）" : "-"}</td></tr>
+                </tbody>
+              </table>
+              <div className="video-admin-modal-actions">
+                {local ? <button type="button" onClick={() => resolveVideoJob({ id: local.id, status: local.status, refunded: local.refunded, creditCost: local.creditCost }, "sync")}>按上游同步/退款</button> : null}
+                {local && lookup.suggestedAction === "recover" ? <button type="button" className="is-primary" onClick={() => resolveVideoJob({ id: local.id, status: local.status, refunded: local.refunded, creditCost: local.creditCost }, "recover")}>一键取回成片/恢复跟踪</button> : null}
+                {local && local.status !== "succeeded" && !local.refunded ? <button type="button" className="is-danger" onClick={() => resolveVideoJob({ id: local.id, status: local.status, refunded: local.refunded, creditCost: local.creditCost }, "refund")}>退用户积分</button> : null}
+                <button type="button" onClick={() => { setLookupInput(lookup.upstreamTaskId || ""); setLookupModal(null); }}>回填到搜索框</button>
+              </div>
+              {up?.requestId ? <p className="video-lookup-tip">需要找 sub.vcnovb.cn 客服核对「上游已扣费但本地退款」时，直接提供上方 <strong>Request ID（{up.requestId}）</strong> 和上游任务号 <strong>{lookup.upstreamTaskId}</strong>。</p> : null}
+            </>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  function renderRerunModal() {
+    const { job, chargeUser } = rerunModal;
+    const estimated = Number(job.creditCost || 0);
+    return (
+      <div className="video-admin-modal-backdrop" onClick={() => setRerunModal(null)}>
+        <div className="video-admin-modal is-narrow" onClick={(e) => e.stopPropagation()}>
+          <div className="video-admin-modal-head">
+            <h3>重跑视频任务</h3>
+            <button type="button" onClick={() => setRerunModal(null)}>关闭</button>
+          </div>
+          <p className="video-rerun-line">原任务：<code>{job.id}</code>（当前：{videoStatusLabel(job.status)}，{job.refunded ? "已退积分" : `未退款 · 原预扣 ${estimated} 积分`}）</p>
+          <p className="video-rerun-line">重跑方式：读取服务器本地保存的首帧/参考图/参考视频与提示词，重新提交一个全新的上游任务；原任务记录保留不覆盖，方便两边对账。</p>
+          {!job.refunded && job.status === "failed" ? (
+            <div className="admin-alert">注意：原任务状态为失败但显示尚未退积分，请先点「退款」退回用户原预扣，或取消后先退款再重跑。</div>
+          ) : null}
+          <label className="video-modal-check">
+            <input type="checkbox" checked={chargeUser} onChange={(e) => setRerunModal((prev) => ({ ...prev, chargeUser: e.target.checked }))} />
+            <span>向用户账户扣除积分（<strong>不勾选 = 平台免费重跑，0 积分，不扣用户钱</strong>；勾选后按当前价格表重算积分预扣，失败照退）</span>
+          </label>
+          <div className="video-admin-modal-actions">
+            <button type="button" onClick={() => setRerunModal(null)}>取消</button>
+            <button type="button" className="is-primary" onClick={() => resolveVideoJob(job, "rerun", { chargeUser })} disabled={Boolean(videoAction[`${job.id}:rerun`])}>
+              {videoAction[`${job.id}:rerun`] ? "提交中…" : chargeUser ? "确认重跑（向用户扣积分）" : "确认平台免费重跑（0 积分）"}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  function renderBatchModal() {
+    const { mode, data } = batchModal;
+    const sum = data?.summary || {};
+    const rows = data?.results || [];
+    return (
+      <div className="video-admin-modal-backdrop" onClick={() => setBatchModal(null)}>
+        <div className="video-admin-modal" onClick={(e) => e.stopPropagation()}>
+          <div className="video-admin-modal-head">
+            <h3>{mode === "lookup" ? "批量对上游结果" : "批量同步/退款结果"}</h3>
+            <button type="button" onClick={() => setBatchModal(null)}>关闭</button>
+          </div>
+          <div className="video-batch-summary">
+            <span>共处理 <strong>{sum.total || 0}</strong></span>
+            {mode === "lookup" ? (
+              <span>本地与上游不一致 <strong className="is-warn">{sum.mismatches || 0}</strong></span>
+            ) : (
+              <>
+                <span>状态变化 <strong>{sum.changed || 0}</strong></span>
+                <span>补拉成成功 <strong className="is-ok">{sum.recoveredToSucceeded || 0}</strong></span>
+                <span>新退款单 <strong>{sum.refunded || 0}</strong></span>
+                <span>失败总数 <strong>{sum.failedCount || 0}</strong></span>
+              </>
+            )}
+            <span>查询/处理异常 <strong className={sum.errors ? "is-bad" : "is-ok"}>{sum.errors || 0}</strong></span>
+          </div>
+          <div className="video-batch-table-wrap">
+            <table className="video-lookup-table">
+              <thead><tr><th>本地任务 ID</th><th>状态变化</th><th>结论说明</th></tr></thead>
+              <tbody>
+                {rows.map((row, idx) => (
+                  <tr key={`${row.id || idx}`}>
+                    <td className="is-wrap"><code>{row.id || "-"}</code></td>
+                    <td>{row.beforeStatus ? `${videoStatusLabel(row.beforeStatus)} → ${videoStatusLabel(row.afterStatus)}` : (row.error ? "异常" : (row.lookup?.local ? videoStatusLabel(row.lookup.local.status) : "本地无记录"))}</td>
+                    <td className="is-wrap">{row.message || row.error || "-"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   async function createRedeemCode(event) {
@@ -245,6 +370,7 @@ export function AdminApp() {
     const search = String(filter?.search || "").trim();
     if (search) params.set("search", search);
     if (filter?.status && filter.status !== "all") params.set("status", filter.status);
+    if (filter?.reason && filter.reason !== "all") params.set("reason", filter.reason);
     const data = await adminFetch(`/api/admin/video-jobs?${params.toString()}`, {}, authToken);
     setVideoJobs(data.jobs || []);
     setVideoTotal(Number(data.total ?? (data.jobs || []).length));
@@ -253,35 +379,111 @@ export function AdminApp() {
   function openVideoJob(jobId) {
     const id = String(jobId || "").trim();
     if (!id) return;
-    videoQueryRef.current = { search: id, status: "all" };
+    videoQueryRef.current = { search: id, status: "all", reason: "all" };
     setVideoStatusFilter("all");
+    setVideoReasonFilter("all");
     setVideoSearch(id);
     setTab("video");
   }
 
-  async function resolveVideoJob(job, action) {
-    if (!job?.id || videoAction[job.id]) return;
-    if (action === "refund" && !window.confirm(`确定为该视频任务退回 ${Number(job.creditCost || 0)} 积分？`)) return;
+  async function resolveVideoJob(job, action, extra = {}) {
+    const rowJob = typeof job === "string" ? { id: job, creditCost: 0, refunded: false, status: "failed" } : job;
+    if (!rowJob?.id) return;
+    const actionKey = `${rowJob.id}:${action}`;
+    if (videoAction[actionKey] || videoAction[rowJob.id]) return;
+    if (action === "refund" && !window.confirm(`确定为任务 ${rowJob.id} 退回预扣积分？（仅原单尚未退款时可退，系统防重复退款）`)) return;
     setError("");
-    setVideoAction((current) => ({ ...current, [job.id]: action }));
+    setVideoNotice("");
+    setVideoAction((current) => ({ ...current, [actionKey]: action }));
     try {
-      await adminFetch(`/api/admin/video-jobs/${encodeURIComponent(job.id)}/resolve`, {
+      const data = await adminFetch(`/api/admin/video-jobs/${encodeURIComponent(rowJob.id)}/resolve`, {
         method: "POST",
         body: JSON.stringify({
           action,
-          reason: action === "refund" ? "管理员后台核对后退款" : ""
+          reason: action === "refund" ? "管理员后台核对后退款" : "",
+          ...extra
         })
       });
+      if (action === "lookup" && data.lookup) {
+        setLookupModal({ title: `任务 ${rowJob.id} 上游对账`, lookup: data.lookup });
+      } else if (action === "rerun" && data.newJobId) {
+        setRerunModal(null);
+        setVideoNotice(`已重跑：新任务编号 ${data.newJobId}（${data.charged ? "已向用户扣积分" : "平台免费重跑，未扣用户积分"}）`);
+        setVideoSearch(rowJob.id);
+        setSelectedVideoIds([]);
+      } else if (action === "sync") {
+        const st = data.job?.status || "";
+        setVideoNotice(`已同步 ${rowJob.id.slice(0, 14)}… → ${videoStatusLabel(st)}${data.job?.refunded ? "（已退款）" : ""}`);
+      } else if (action === "recover") {
+        setLookupModal(null);
+        setVideoNotice(data.job?.status === "succeeded" ? `已从上游取回成片：${rowJob.id}` : `已恢复跟踪，当前状态：${videoStatusLabel(data.job?.status)}`);
+      }
+      await refreshAll(token, { silent: true });
+    } catch (err) {
+      if (action === "recover" || action === "lookup") {
+        setLookupModal((prev) => (prev ? { ...prev, actionError: err.message } : { title: "操作提示", lookup: null, actionError: err.message }));
+      } else {
+        setError(err.message);
+      }
+    } finally {
+      setVideoAction((current) => {
+        const next = { ...current };
+        delete next[actionKey];
+        delete next[rowJob.id];
+        return next;
+      });
+    }
+  }
+
+  async function handleLookupUpstream() {
+    const raw = String(lookupInput || "").trim();
+    if (!raw || lookupBusy) return;
+    setLookupBusy(true);
+    setError("");
+    try {
+      const body = raw.startsWith("vrt_") || /^[A-Za-z0-9]{20,}$/.test(raw) ? { upstreamTaskId: raw } : { jobId: raw, upstreamTaskId: raw };
+      const params = new URLSearchParams();
+      if (raw.startsWith("vrt_") || (!raw.startsWith("vid_") && /^[A-Za-z0-9._:-]{12,}$/.test(raw))) params.set("upstreamTaskId", raw);
+      else params.set("jobId", raw);
+      const data = await adminFetch("/api/admin/video-jobs/lookup-upstream", {
+        method: "POST",
+        body: JSON.stringify(raw.startsWith("vrt_") || (!raw.startsWith("vid_") && /^[A-Za-z0-9._:-]{12,}$/.test(raw)) ? { upstreamTaskId: raw } : { jobId: raw })
+      });
+      void body; void params;
+      setLookupModal({ title: `对上游查询：${raw}`, lookup: data.lookup });
+    } catch (err) {
+      setLookupModal({ title: `对上游查询：${raw}`, lookup: null, actionError: err.message });
+    } finally {
+      setLookupBusy(false);
+    }
+  }
+
+  async function handleBatchVideoJobs(ids, mode) {
+    const list = (Array.isArray(ids) ? ids : []).map((item) => String(item || "").trim()).filter(Boolean).slice(0, 100);
+    if (!list.length) {
+      setVideoNotice("请先勾选要批量处理的任务，或使用「当前筛选列表批量处理」");
+      return;
+    }
+    const modeLabel = mode === "lookup" ? "批量对上游（只读查询上游真实状态并对比本地，不改积分）" : "批量同步进度/按上游结果退款或补拉";
+    if (!window.confirm(`确认对选中的 ${list.length} 条任务执行「${modeLabel}」？`)) return;
+    setBatchBusy(mode);
+    setError("");
+    try {
+      const data = await adminFetch("/api/admin/video-jobs/batch", {
+        method: "POST",
+        body: JSON.stringify({ ids: list, mode })
+      });
+      setBatchModal({ mode, data });
       await refreshAll(token, { silent: true });
     } catch (err) {
       setError(err.message);
     } finally {
-      setVideoAction((current) => {
-        const next = { ...current };
-        delete next[job.id];
-        return next;
-      });
+      setBatchBusy("");
     }
+  }
+
+  function toggleVideoSelect(id) {
+    setSelectedVideoIds((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id]));
   }
 
   function selectCreditTraceAccount(account) {
@@ -1018,13 +1220,22 @@ export function AdminApp() {
                     <option value="succeeded">已完成</option>
                     <option value="failed">失败</option>
                   </select>
-                  {(videoSearch || videoStatusFilter !== "all") && (
+                  <select value={videoReasonFilter} onChange={(event) => setVideoReasonFilter(event.target.value)} aria-label="按失败原因筛选">
+                    <option value="all">全部失败原因</option>
+                    <option value="copyright">版权拦截（upstream_copyright）</option>
+                    <option value="policy">内容/肖像审核（policy / portrait）</option>
+                    <option value="quota">通道额度或限流（quota / rate_limit）</option>
+                    <option value="param">参数/提示词被拒（rejected / copyright词）</option>
+                    <option value="failed">所有失败单（status=failed）</option>
+                  </select>
+                  {(videoSearch || videoStatusFilter !== "all" || videoReasonFilter !== "all") && (
                     <button
                       type="button"
                       className="video-filter-reset"
                       onClick={() => {
                         setVideoSearch("");
                         setVideoStatusFilter("all");
+                        setVideoReasonFilter("all");
                       }}
                     >
                       清空筛选
@@ -1032,14 +1243,37 @@ export function AdminApp() {
                   )}
                 </div>
               </div>
+              <div className="video-admin-ops">
+                <div className="video-admin-lookup-bar">
+                  <strong>对上游 / 查任务：</strong>
+                  <input
+                    value={lookupInput}
+                    onChange={(e) => setLookupInput(e.target.value)}
+                    placeholder="粘贴本地任务 ID（vid_…）或上游任务编号（vrt_…），点查上游"
+                    onKeyDown={(e) => { if (e.key === "Enter") handleLookupUpstream(); }}
+                  />
+                  <button type="button" onClick={handleLookupUpstream} disabled={lookupBusy}>{lookupBusy ? "查询中…" : "查上游"}</button>
+                </div>
+                <div className="video-admin-batch-bar">
+                  <label><input type="checkbox" checked={videoJobs.length > 0 && videoJobs.every((j) => selectedVideoIds.includes(j.id))} onChange={(e) => setSelectedVideoIds(e.target.checked ? videoJobs.map((j) => j.id) : [])} /> 全选本页</label>
+                  <span className="video-batch-count">已勾选 {selectedVideoIds.length} 条</span>
+                  <button type="button" onClick={() => handleBatchVideoJobs(selectedVideoIds, "sync")} disabled={Boolean(batchBusy)}>{batchBusy === "sync" ? "批量处理中…" : "批量同步/退款"}</button>
+                  <button type="button" onClick={() => handleBatchVideoJobs(selectedVideoIds, "lookup")} disabled={Boolean(batchBusy)}>{batchBusy === "lookup" ? "查询中…" : "批量对上游"}</button>
+                  <span className="video-batch-sep">|</span>
+                  <button type="button" onClick={() => handleBatchVideoJobs(videoJobs.map((j) => j.id), "sync")} disabled={Boolean(batchBusy) || !videoJobs.length}>当前筛选前 {Math.min(100, videoJobs.length)} 条批量同步</button>
+                  <button type="button" onClick={() => handleBatchVideoJobs(videoJobs.map((j) => j.id), "lookup")} disabled={Boolean(batchBusy) || !videoJobs.length}>当前筛选批量对上游</button>
+                  {videoNotice ? <span className="video-ops-notice">{videoNotice}</span> : null}
+                </div>
+              </div>
               <div className="admin-table-card video-table-card">
                 <table>
                   <thead>
-                    <tr><th>成片</th><th>账号</th><th>模型 / 规格</th><th>状态</th><th>积分</th><th>创建时间</th><th>提示词 / 任务</th><th>操作</th></tr>
+                    <tr><th className="video-col-check"></th><th>成片</th><th>账号</th><th>模型 / 规格</th><th>状态</th><th>积分</th><th>创建时间</th><th>提示词 / 任务</th><th>操作</th></tr>
                   </thead>
                   <tbody>
                     {videoJobs.map((job) => (
                       <tr key={job.id}>
+                        <td className="video-col-check"><input type="checkbox" checked={selectedVideoIds.includes(job.id)} onChange={() => toggleVideoSelect(job.id)} aria-label={`选择 ${job.id}`} /></td>
                         <td>
                           {job.videoUrl ? (
                             <a className="video-thumb-link" href={job.videoUrl} target="_blank" rel="noreferrer" title="打开成片">
@@ -1062,6 +1296,8 @@ export function AdminApp() {
                         <td>
                           <span className={`video-status-badge ${videoStatusTone(job.status)}`}>{videoStatusLabel(job.status)}</span>
                           {job.refunded ? <small className="video-refunded-note">已退款</small> : null}
+                          {videoFailureReasonTag(job) ? <small className="video-reason-tag">{videoFailureReasonTag(job)}</small> : null}
+                          {job.status !== "succeeded" && job.upstreamTaskId ? <small className="video-upstream-status">上游: {job.upstreamStatus || "未知"}</small> : null}
                         </td>
                         <td>
                           {Number(job.creditCost || 0)}
@@ -1072,33 +1308,48 @@ export function AdminApp() {
                           <span title={job.prompt || ""}>{job.prompt || "-"}</span>
                           <small title={job.id}>{job.id}</small>
                           {job.error ? <small className="video-error-text" title={job.error}>{job.error}</small> : null}
+                          {job.upstreamError ? <small className="video-upstream-error" title={job.upstreamError}>上游原始报错：{job.upstreamError}</small> : null}
+                          {job.upstreamTaskId ? <small className="video-task-meta" title={job.upstreamTaskId}>上游任务：{job.upstreamTaskId}</small> : null}
+                          {job.upstreamRequestId ? <small className="video-task-meta" title={job.upstreamRequestId}>Request ID：{job.upstreamRequestId}</small> : null}
+                          {job.rerunOf ? <small className="video-task-meta">重跑自：{job.rerunOf}</small> : null}
                         </td>
                         <td>
                           <div className="video-row-actions">
                             {job.videoUrl ? (
                               <a href={job.videoUrl} target="_blank" rel="noreferrer"><ExternalLink size={13} />看成片</a>
                             ) : null}
-                            {["needs_attention", "uncertain"].includes(job.status) ? (
-                              <>
-                                <button type="button" onClick={() => resolveVideoJob(job, "sync")} disabled={Boolean(videoAction[job.id])}>
-                                  <RotateCcw size={13} />{videoAction[job.id] === "sync" ? "核对中" : "核对"}
-                                </button>
-                                <button type="button" className="danger" onClick={() => resolveVideoJob(job, "refund")} disabled={Boolean(videoAction[job.id])}>
-                                  {videoAction[job.id] === "refund" ? "退款中" : "退款"}
-                                </button>
-                              </>
+                            <button type="button" className="is-lookup" onClick={() => resolveVideoJob(job, "lookup")} disabled={lookupBusy || Boolean(videoAction[`${job.id}:lookup`])}>
+                              <Search size={12} />{videoAction[`${job.id}:lookup`] ? "对账中" : "对上游"}
+                            </button>
+                            {job.status !== "succeeded" ? (
+                              <button type="button" onClick={() => resolveVideoJob(job, "sync")} disabled={Boolean(videoAction[`${job.id}:sync`])}>
+                                <RotateCcw size={12} />{videoAction[`${job.id}:sync`] ? "刷新中" : "刷新"}
+                              </button>
+                            ) : null}
+                            {job.status !== "succeeded" ? (
+                              <button type="button" className="is-rerun" onClick={() => setRerunModal({ job, chargeUser: false })} disabled={Boolean(videoAction[job.id])}>
+                                <Clapperboard size={12} />重跑
+                              </button>
+                            ) : null}
+                            {!job.refunded && job.status !== "succeeded" ? (
+                              <button type="button" className="danger" onClick={() => resolveVideoJob(job, "refund")} disabled={Boolean(videoAction[`${job.id}:refund`])}>
+                                {videoAction[`${job.id}:refund`] ? "退款中" : "退款"}
+                              </button>
                             ) : null}
                           </div>
                         </td>
                       </tr>
                     ))}
                     {!videoJobs.length && (
-                      <tr><td colSpan="8" className="video-empty-cell">没有符合条件的视频记录。</td></tr>
+                      <tr><td colSpan="9" className="video-empty-cell">没有符合条件的视频记录。</td></tr>
                     )}
                   </tbody>
                 </table>
               </div>
             </section>
+            {lookupModal ? renderLookupModal() : null}
+            {rerunModal ? renderRerunModal() : null}
+            {batchModal ? renderBatchModal() : null}
           </>
         )}
 
@@ -1894,6 +2145,20 @@ function videoModelLabel(model) {
     mini: "Seedance 2.0 Mini"
   };
   return map[model] || model || "未知模型";
+}
+
+function videoFailureReasonTag(job) {
+  const code = String(job?.errorCode || "");
+  if (code === "upstream_copyright") return "原因：版权拦截";
+  if (code === "upstream_content_policy") return "原因：内容审核";
+  if (code === "upstream_portrait") return "原因：肖像限制";
+  if (code === "upstream_quota") return "原因：上游额度不足";
+  if (code === "upstream_rate_limit") return "原因：上游限流";
+  if (code === "upstream_rejected" || code === "PROMPT_COPYRIGHT" || code === "PROMPT_REJECTED") return "原因：参数/前置拦截";
+  if (code === "admin_refund") return "人工退款";
+  if (code === "user_abandon_rerun") return "用户取消重跑";
+  if (job?.status === "failed") return "失败（其他原因）";
+  return "";
 }
 
 function videoStatusLabel(status) {

@@ -70,7 +70,10 @@ export function initVideoTables(db = getDatabase()) {
   for (const [name, definition] of [
     ["usage_tokens", "INTEGER"],
     ["pricing_json", "TEXT"],
-    ["settled_credits", "INTEGER"]
+    ["settled_credits", "INTEGER"],
+    ["upstream_request_id", "TEXT NOT NULL DEFAULT ''"],
+    ["upstream_error", "TEXT NOT NULL DEFAULT ''"],
+    ["rerun_of", "TEXT NOT NULL DEFAULT ''"]
   ]) {
     if (!columns.some((column) => column.name === name)) {
       db.exec(`ALTER TABLE video_jobs ADD COLUMN ${name} ${definition}`);
@@ -125,6 +128,46 @@ export function getVideoJobById(id) {
   return getDatabase().prepare("SELECT * FROM video_jobs WHERE id = ?").get(String(id || ""));
 }
 
+export function getVideoJobByUpstreamTaskId(taskId) {
+  const value = String(taskId || "").trim();
+  if (!value) return null;
+  return getDatabase().prepare("SELECT * FROM video_jobs WHERE upstream_task_id = ? ORDER BY created_at DESC LIMIT 1").get(value) || null;
+}
+
+export function getLatestVideoJobForAccount(account, { excludeId = "" } = {}) {
+  const value = String(account || "");
+  if (!value) return null;
+  return (
+    getDatabase()
+      .prepare(
+        `SELECT * FROM video_jobs
+         WHERE account = ? AND id != ?
+         ORDER BY created_at DESC, rowid DESC LIMIT 1`
+      )
+      .get(value, String(excludeId || "")) || null
+  );
+}
+
+export function updateVideoJobUpstreamMeta(id, { requestId, upstreamError, upstreamStatus, now = new Date().toISOString() } = {}) {
+  const sets = ["updated_at = ?"];
+  const params = [now];
+  if (requestId !== undefined && requestId !== null && String(requestId) !== "") {
+    sets.push("upstream_request_id = ?");
+    params.push(String(requestId).slice(0, 120));
+  }
+  if (upstreamError !== undefined && upstreamError !== null) {
+    sets.push("upstream_error = ?");
+    params.push(String(upstreamError).slice(0, 500));
+  }
+  if (upstreamStatus !== undefined && upstreamStatus !== null && String(upstreamStatus) !== "") {
+    sets.push("upstream_status = ?");
+    params.push(String(upstreamStatus));
+  }
+  params.push(String(id || ""));
+  getDatabase().prepare(`UPDATE video_jobs SET ${sets.join(", ")} WHERE id = ?`).run(...params);
+  return getVideoJobById(id);
+}
+
 export function getVideoJobForAccount(id, account) {
   return getDatabase()
     .prepare("SELECT * FROM video_jobs WHERE id = ? AND account = ?")
@@ -151,7 +194,7 @@ export function listVideoJobs(account, limit = 12) {
     .map(toPublicStatusRow);
 }
 
-function buildAdminVideoJobFilter({ status = "", search = "" } = {}) {
+function buildAdminVideoJobFilter({ status = "", search = "", reason = "" } = {}) {
   const clauses = [];
   const params = [];
   const safeStatus = String(status || "").trim();
@@ -165,11 +208,23 @@ function buildAdminVideoJobFilter({ status = "", search = "" } = {}) {
       params.push(safeStatus);
     }
   }
+  const safeReason = String(reason || "").trim();
+  if (safeReason === "copyright") {
+    clauses.push("error_code = 'upstream_copyright'");
+  } else if (safeReason === "policy") {
+    clauses.push("error_code IN ('upstream_content_policy', 'upstream_portrait')");
+  } else if (safeReason === "quota") {
+    clauses.push("error_code IN ('upstream_quota', 'upstream_rate_limit')");
+  } else if (safeReason === "param") {
+    clauses.push("error_code IN ('upstream_rejected', 'PROMPT_COPYRIGHT', 'PROMPT_REJECTED')");
+  } else if (safeReason === "failed") {
+    clauses.push("status = 'failed'");
+  }
   const term = String(search || "").trim();
   if (term) {
     const like = `%${term}%`;
-    clauses.push("(account LIKE ? OR id LIKE ? OR prompt LIKE ? OR model LIKE ? OR upstream_task_id LIKE ?)");
-    params.push(like, like, like, like, like);
+    clauses.push("(account LIKE ? OR id LIKE ? OR prompt LIKE ? OR model LIKE ? OR upstream_task_id LIKE ? OR upstream_request_id LIKE ? OR rerun_of LIKE ?)");
+    params.push(like, like, like, like, like, like, like);
   }
   return {
     where: clauses.length ? `WHERE ${clauses.join(" AND ")}` : "",
@@ -183,10 +238,10 @@ export function countAdminVideoJobs(filter = {}) {
   return Number(row?.count || 0);
 }
 
-export function listAdminVideoJobs({ status = "", limit = 30, offset = 0, search = "" } = {}) {
+export function listAdminVideoJobs({ status = "", limit = 30, offset = 0, search = "", reason = "" } = {}) {
   const safeLimit = Math.min(Math.max(Math.trunc(Number(limit) || 30), 1), 100);
   const safeOffset = Math.max(Math.trunc(Number(offset) || 0), 0);
-  const { where, params } = buildAdminVideoJobFilter({ status, search });
+  const { where, params } = buildAdminVideoJobFilter({ status, search, reason });
   const rows = getDatabase()
     .prepare(`SELECT * FROM video_jobs ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`)
     .all(...params, safeLimit, safeOffset);
@@ -196,6 +251,9 @@ export function listAdminVideoJobs({ status = "", limit = 30, offset = 0, search
     requestHash: row.request_hash,
     upstreamModel: row.upstream_model,
     upstreamTaskId: row.upstream_task_id || "",
+    upstreamRequestId: row.upstream_request_id || "",
+    upstreamError: row.upstream_error || "",
+    rerunOf: row.rerun_of || "",
     remoteVideoUrl: row.remote_video_url ? "[stored]" : "",
     framePath: row.frame_path || "",
     videoPath: row.video_path || "",
@@ -258,9 +316,21 @@ export function getVideoJobsForPolling(nowIso = new Date().toISOString()) {
       `SELECT * FROM video_jobs
        WHERE (status IN ('queued', 'running', 'saving'))
           OR (status IN ('reserved', 'submitting'))
-       ORDER BY created_at ASC LIMIT 50`
+          OR (status IN ('needs_attention', 'uncertain') AND upstream_task_id IS NOT NULL AND next_poll_at IS NOT NULL)
+       ORDER BY CASE WHEN next_poll_at IS NULL OR next_poll_at <= ? THEN 0 ELSE 1 END, created_at ASC
+       LIMIT 50`
     )
-    .all();
+    .all(nowIso);
+}
+
+export function getPendingSettlementVideoJobs(limit = 10) {
+  return getDatabase()
+    .prepare(
+      `SELECT * FROM video_jobs
+       WHERE status = 'succeeded' AND settled_credits IS NULL AND refunded = 0 AND credit_cost > 0
+       ORDER BY completed_at ASC LIMIT ?`
+    )
+    .all(Math.min(Math.max(Math.trunc(Number(limit) || 10), 1), 50));
 }
 
 export function createVideoJobWithHold(input) {
@@ -303,8 +373,8 @@ export function createVideoJobWithHold(input) {
       .prepare(
         `INSERT INTO video_jobs (
           id, account, idempotency_key, request_hash, model, upstream_model, duration, resolution, prompt,
-          frame_path, frame_url, frame_width, frame_height, inputs_json, status, credit_cost, pricing_json, next_poll_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?, ?, ?)`
+          frame_path, frame_url, frame_width, frame_height, inputs_json, status, credit_cost, pricing_json, next_poll_at, created_at, updated_at, rerun_of
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?, ?, ?, ?)`
       )
       .run(
         input.id,
@@ -325,24 +395,27 @@ export function createVideoJobWithHold(input) {
         input.pricingJson || null,
         now,
         now,
-        now
+        now,
+        String(input.rerunOf || "")
       );
 
-    const deduct = database
-      .prepare("UPDATE users SET credits = credits - ?, updated_at = ? WHERE account = ? AND credits >= ?")
-      .run(cost, now, input.account, cost);
-    if (!deduct.changes) {
-      const error = new Error("积分不足，请先充值或兑换积分");
-      error.code = "INSUFFICIENT_CREDITS";
-      throw error;
-    }
+    if (cost > 0) {
+      const deduct = database
+        .prepare("UPDATE users SET credits = credits - ?, updated_at = ? WHERE account = ? AND credits >= ?")
+        .run(cost, now, input.account, cost);
+      if (!deduct.changes) {
+        const error = new Error("积分不足，请先充值或兑换积分");
+        error.code = "INSUFFICIENT_CREDITS";
+        throw error;
+      }
 
-    database
-      .prepare(
-        `INSERT INTO credit_logs (account, type, credits, cost, code, model, quality, prompt, ip, created_at)
-         VALUES (?, 'generate', NULL, ?, ?, ?, 'video', ?, ?, ?)`
-      )
-      .run(input.account, cost, `video:${input.id}`, input.modelId, input.prompt.slice(0, 500), input.ip || "", now);
+      database
+        .prepare(
+          `INSERT INTO credit_logs (account, type, credits, cost, code, model, quality, prompt, ip, created_at)
+           VALUES (?, 'generate', NULL, ?, ?, ?, 'video', ?, ?, ?)`
+        )
+        .run(input.account, cost, `video:${input.id}`, input.modelId, input.prompt.slice(0, 500), input.ip || "", now);
+    }
 
     database.exec("COMMIT");
     const job = getVideoJobById(input.id);
@@ -370,14 +443,15 @@ export function markVideoSubmitting(id, now = new Date().toISOString()) {
   return result.changes > 0;
 }
 
-export function attachVideoTask(id, { upstreamTaskId, upstreamStatus = "queued", status = "queued", nextPollAt, now = new Date().toISOString() }) {
+export function attachVideoTask(id, { upstreamTaskId, upstreamStatus = "queued", status = "queued", nextPollAt, requestId = "", now = new Date().toISOString() }) {
   getDatabase()
     .prepare(
       `UPDATE video_jobs
-       SET upstream_task_id = ?, upstream_status = ?, status = ?, next_poll_at = ?, updated_at = ?, error = '', error_code = ''
-       WHERE id = ? AND status IN ('submitting', 'queued', 'running')`
+       SET upstream_task_id = ?, upstream_status = ?, status = ?, next_poll_at = ?, updated_at = ?, error = '', error_code = '',
+           upstream_request_id = CASE WHEN ? != '' THEN ? ELSE upstream_request_id END
+       WHERE id = ? AND status IN ('submitting', 'queued', 'running', 'needs_attention')`
     )
-    .run(upstreamTaskId, upstreamStatus, status, nextPollAt || now, now, id);
+    .run(upstreamTaskId, upstreamStatus, status, nextPollAt || now, now, requestId, requestId, id);
   return getVideoJobById(id);
 }
 
@@ -387,9 +461,22 @@ export function updateVideoJobPoll(id, { status, upstreamStatus, nextPollAt, pol
       `UPDATE video_jobs
        SET status = COALESCE(?, status), upstream_status = COALESCE(?, upstream_status),
            next_poll_at = COALESCE(?, next_poll_at), poll_attempts = COALESCE(?, poll_attempts), updated_at = ?
-       WHERE id = ? AND status IN ('queued', 'running', 'saving')`
+       WHERE id = ? AND status IN ('queued', 'running', 'saving', 'needs_attention', 'uncertain')`
     )
     .run(status || null, upstreamStatus ?? null, nextPollAt || null, pollAttempts ?? null, now, id);
+  return getVideoJobById(id);
+}
+
+export function reopenVideoJob(id, { status = "running", upstreamStatus = null, remoteVideoUrl = null, nextPollAt = null, resetDownloadAttempts = true, now = new Date().toISOString() } = {}) {
+  getDatabase()
+    .prepare(
+      `UPDATE video_jobs
+       SET status = ?, upstream_status = COALESCE(?, upstream_status), remote_video_url = COALESCE(?, remote_video_url),
+           error = '', error_code = '', next_poll_at = COALESCE(?, next_poll_at),
+           download_attempts = CASE WHEN ? THEN 0 ELSE download_attempts END, updated_at = ?
+       WHERE id = ? AND status NOT IN ('succeeded')`
+    )
+    .run(status, upstreamStatus, remoteVideoUrl, nextPollAt || now, resetDownloadAttempts ? 1 : 0, now, id);
   return getVideoJobById(id);
 }
 
@@ -399,20 +486,35 @@ export function markVideoSaving(id, remoteVideoUrl, now = new Date().toISOString
       `UPDATE video_jobs
        SET status = 'saving', upstream_status = 'succeeded', remote_video_url = ?, next_poll_at = ?, updated_at = ?,
            usage_tokens = COALESCE(?, usage_tokens), pricing_json = COALESCE(?, pricing_json)
-       WHERE id = ? AND status IN ('queued', 'running', 'saving')`
+       WHERE id = ? AND status IN ('queued', 'running', 'saving', 'needs_attention', 'uncertain')`
     )
     .run(remoteVideoUrl, now, now, usage.usageTokens ?? null, usage.pricingJson ?? null, id);
   return getVideoJobById(id);
 }
 
-export function markVideoJobUncertain(id, { code = "result_uncertain", message = "任务结果待核对，预扣积分暂时保留", now = new Date().toISOString() } = {}) {
+const AUTO_RETRY_ATTENTION_CODES = new Set([
+  "poll_timeout",
+  "poll_network_error",
+  "poll_http_error",
+  "poll_rate_limited",
+  "billing_pending",
+  "missing_usage",
+  "download_failed",
+  "invalid_video_url",
+  "missing_video_url"
+]);
+
+export function markVideoJobUncertain(id, { code = "result_uncertain", message = "任务结果待核对，预扣积分暂时保留", nextPollAt = null, now = new Date().toISOString() } = {}) {
+  const existing = getVideoJobById(id);
+  const autoRetry = AUTO_RETRY_ATTENTION_CODES.has(code) || String(code).startsWith("poll_http_");
+  const effectiveNextPoll = nextPollAt || (autoRetry && existing?.upstream_task_id ? new Date(Date.parse(now) + 30_000).toISOString() : null);
   getDatabase()
     .prepare(
       `UPDATE video_jobs
-       SET status = 'needs_attention', error = ?, error_code = ?, next_poll_at = NULL, updated_at = ?
-       WHERE id = ? AND status IN ('reserved', 'submitting', 'queued', 'running', 'saving')`
+       SET status = 'needs_attention', error = ?, error_code = ?, next_poll_at = ?, updated_at = ?
+       WHERE id = ? AND status IN ('reserved', 'submitting', 'queued', 'running', 'saving', 'needs_attention', 'uncertain')`
     )
-    .run(message, code, now, id);
+    .run(message, code, effectiveNextPoll, now, id);
   return getVideoJobById(id);
 }
 
@@ -434,7 +536,7 @@ export function markVideoSucceeded(id, { videoPath, videoUrl, posterUrl, fileSiz
       `UPDATE video_jobs
        SET status = 'succeeded', video_path = ?, video_url = ?, poster_url = ?, file_size = ?,
            error = '', error_code = '', next_poll_at = NULL, completed_at = ?, updated_at = ?
-       WHERE id = ? AND status IN ('queued', 'running', 'saving')`
+       WHERE id = ? AND status IN ('queued', 'running', 'saving', 'needs_attention', 'uncertain')`
     )
     .run(videoPath, videoUrl, posterUrl, fileSize ?? null, completedAt, completedAt, id);
   return getVideoJobById(id);
@@ -487,10 +589,10 @@ export function settleVideoJobUsage(id, { usageTokens = null, settledCredits = n
 function refundJobInTransaction(database, id, { code, message, allowAnyNonSucceeded = false, now = new Date().toISOString() }) {
   const job = getVideoJobById(id);
   if (!job) return { job: null, refunded: false };
-  if (TERMINAL_STATUSES.includes(job.status) || job.refunded) {
+  if (job.status === "succeeded" || job.refunded) {
     return { job, refunded: false };
   }
-  const allowed = allowAnyNonSucceeded || VIDEO_IN_FLIGHT_STATUSES.includes(job.status);
+  const allowed = allowAnyNonSucceeded || VIDEO_IN_FLIGHT_STATUSES.includes(job.status) || job.status === "failed" || ["needs_attention", "uncertain"].includes(job.status);
   if (!allowed) return { job, refunded: false };
 
   const cost = Number(job.credit_cost || 0);
@@ -499,8 +601,8 @@ function refundJobInTransaction(database, id, { code, message, allowAnyNonSuccee
     .prepare(
       `UPDATE video_jobs
        SET status = 'failed', error = ?, error_code = ?, refunded = 1, refunded_at = ?,
-           next_poll_at = NULL, remote_video_url = NULL, updated_at = ?
-       WHERE id = ? AND status NOT IN ('succeeded', 'failed') AND refunded = 0`
+           next_poll_at = NULL, updated_at = ?
+       WHERE id = ? AND status != 'succeeded' AND refunded = 0`
     )
     .run(message, code, nowIso, nowIso, id);
   if (!update.changes) return { job: getVideoJobById(id), refunded: false };
@@ -513,7 +615,7 @@ function refundJobInTransaction(database, id, { code, message, allowAnyNonSuccee
   const existingRefund = database
     .prepare("SELECT id FROM credit_logs WHERE account = ? AND type = 'refund' AND code = ? LIMIT 1")
     .get(job.account, refundCode);
-  if (!existingRefund) {
+  if (!existingRefund && cost > 0) {
     database
       .prepare(
         `INSERT INTO credit_logs (account, type, credits, cost, code, model, quality, prompt, ip, created_at)

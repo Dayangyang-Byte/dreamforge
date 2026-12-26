@@ -1635,3 +1635,96 @@
   border-radius: 8px;
   padding: 5px 8px;
 }
+
+/* 2026-12-26 版权词前置提示、退款字面结果、重跑与防重对比弹窗 */
+.video-copyright-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid rgba(255, 193, 92, 0.42);
+  border-radius: 12px;
+  background: rgba(110, 72, 12, 0.24);
+  color: #ffe1a8;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.video-copyright-warn svg { flex: 0 0 auto; margin-top: 2px; color: #ffcf70; }
+.video-copyright-warn strong { display: block; color: #ffe9c2; font-size: 13px; margin-bottom: 3px; }
+.video-copyright-warn p { margin: 0; color: rgba(255, 225, 168, 0.9); }
+
+.video-refund-status-line {
+  color: #b8f5d4 !important;
+  font-weight: 700;
+  font-size: 13px !important;
+}
+.video-error-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.video-error-panel .video-error-actions .video-btn { margin-top: 9px; }
+
+.video-hang-panel {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid rgba(255, 205, 112, 0.24);
+  border-radius: 12px;
+  background: rgba(88, 64, 20, 0.18);
+}
+.video-hang-panel p { margin: 0 0 8px; color: rgba(255, 232, 190, 0.92); font-size: 12.5px; line-height: 1.6; }
+.video-hang-panel .video-hang-note { color: rgba(216, 224, 242, 0.72); font-size: 12px; }
+
+.video-history-error {
+  display: block;
+  margin-top: 6px;
+  color: rgba(255, 180, 191, 0.78);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.video-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(5, 9, 20, 0.78);
+  backdrop-filter: blur(6px);
+}
+.video-modal-card {
+  width: min(760px, 100%);
+  max-height: 90vh;
+  overflow-y: auto;
+  border: 1px solid rgba(126, 156, 224, 0.28);
+  border-radius: 18px;
+  padding: 22px;
+  background: #121a2e;
+  color: #eaf1ff;
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.55);
+}
+.video-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.video-modal-head h3 { margin: 0; font-size: 18px; }
+.video-modal-head button { border: 0; background: transparent; color: #cbd7f5; cursor: pointer; padding: 4px; }
+.video-modal-desc { margin: 0 0 8px; font-size: 13.5px; line-height: 1.65; color: rgba(234, 241, 255, 0.92); }
+.video-modal-sim { margin: 0 0 14px; font-size: 12px; color: #ffd892; }
+.video-modal-refund-ok { margin: 0 0 12px; padding: 10px 12px; border-radius: 10px; background: rgba(42, 142, 98, 0.16); color: #b8f5d4; font-size: 13px; }
+.video-modal-refund-warn { margin: 0 0 12px; padding: 10px 12px; border-radius: 10px; background: rgba(120, 84, 20, 0.22); color: #ffe1a8; font-size: 12.5px; line-height: 1.6; }
+.video-compare-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 10px 0 16px; }
+.video-compare-box { border: 1px solid rgba(126, 156, 224, 0.18); border-radius: 12px; padding: 12px; background: rgba(18, 27, 50, 0.6); }
+.video-compare-box strong { display: block; margin-bottom: 8px; font-size: 12.5px; color: #c8d8ff; }
+.video-compare-box img { display: block; width: 100%; max-height: 180px; object-fit: contain; border-radius: 8px; background: rgba(0,0,0,0.35); margin-bottom: 8px; }
+.video-compare-box p { margin: 0 0 6px; font-size: 12px; line-height: 1.55; color: rgba(234, 241, 255, 0.85); max-height: 96px; overflow-y: auto; word-break: break-word; }
+.video-compare-box small { color: rgba(176, 192, 228, 0.65); font-size: 11px; word-break: break-all; }
+.video-modal-check { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; color: #ffe1a8; cursor: pointer; line-height: 1.5; }
+.video-modal-check input { margin-top: 3px; }
+.video-modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+.video-modal-actions .video-btn { display: inline-flex; align-items: center; gap: 6px; }
+.video-modal-actions .video-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+@media (max-width: 640px) {
+  .video-compare-grid { grid-template-columns: 1fr; }
+}
+

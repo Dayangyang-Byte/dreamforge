@@ -262,6 +262,8 @@ app.post("/api/video/jobs", async (req, res) => {
       referenceVideos: req.body?.videos,
       frameDataUrl: req.body?.frameDataUrl,
       idempotencyKey,
+      confirmedBaseJobId: String(req.body?.confirmedBaseJobId || ""),
+      forceRepeat: req.body?.forceRepeat === true,
       ip: getClientIp(req)
     });
     req.auditDetail = { jobId: result.job?.id || "", duplicate: Boolean(result.duplicate) };
@@ -272,14 +274,42 @@ app.post("/api/video/jobs", async (req, res) => {
     });
   } catch (error) {
     if (error instanceof VideoServiceError) {
+      if (error.retryAfterMs) res.setHeader("Retry-After", String(Math.ceil(Number(error.retryAfterMs) / 1000)));
       return res.status(error.status).json({
         error: error.message,
         code: error.code,
-        activeJob: error.activeJob || undefined
+        activeJob: error.activeJob || undefined,
+        previousJob: error.previousJob || undefined,
+        retryAfterMs: error.retryAfterMs || undefined,
+        similarity: error.similarity || undefined,
+        imagesSame: error.imagesSame || undefined,
+        matchedWords: error.matchedWords || undefined,
+        details: error.details && Object.keys(error.details).length ? error.details : undefined
       });
     }
     console.warn("[video] create job failed:", error?.message || error);
     res.status(500).json({ error: "视频任务创建失败，请稍后重试", code: "VIDEO_CREATE_FAILED" });
+  }
+});
+
+app.post("/api/video/jobs/:id/rerun", async (req, res) => {
+  try {
+    const { user } = await requireUser(req);
+    req.auditAction = "user_rerun_video_job";
+    req.auditAccount = user.account;
+    const result = await videoService.userRerunJob(req.params.id, user.account);
+    req.auditDetail = { jobId: req.params.id, newJobId: result.job?.id || "", charged: true };
+    res.status(201).json({
+      job: videoService.publicJob(result.job),
+      duplicate: Boolean(result.duplicate),
+      credits: result.credits
+    });
+  } catch (error) {
+    if (error instanceof VideoServiceError) {
+      return res.status(error.status).json({ error: error.message, code: error.code, activeJob: error.activeJob || undefined });
+    }
+    console.warn("[video] user rerun failed:", error?.message || error);
+    res.status(500).json({ error: "重跑失败，请稍后重试", code: "VIDEO_RERUN_FAILED" });
   }
 });
 
@@ -288,7 +318,8 @@ app.get("/api/admin/video-jobs", async (req, res) => {
     requireAdmin(req);
     const filter = {
       status: req.query.status || "",
-      search: req.query.search || ""
+      search: req.query.search || "",
+      reason: req.query.reason || ""
     };
     const jobs = listAdminVideoJobs({
       ...filter,
@@ -316,12 +347,59 @@ app.post("/api/admin/video-jobs/:id/resolve", async (req, res) => {
       req.auditDetail = { jobId: req.params.id, action, refunded: result.refunded };
       return res.json({ job: videoService.publicJob(result.job), refunded: result.refunded });
     }
-    res.status(400).json({ error: "action 仅支持 sync 或 refund" });
+    if (action === "recover") {
+      const job = await videoService.recoverVideoJob(req.params.id);
+      req.auditDetail = { jobId: req.params.id, action, status: job?.status };
+      return res.json({ job: videoService.publicJob(job) });
+    }
+    if (action === "rerun") {
+      const result = await videoService.adminRerunJob(req.params.id, { chargeUser: Boolean(req.body?.chargeUser) });
+      req.auditDetail = { jobId: req.params.id, newJobId: result.job?.id || "", action, chargeUser: Boolean(req.body?.chargeUser) };
+      return res.json({ job: videoService.publicJob(result.job), newJobId: result.job?.id || "", charged: result.charged, credits: result.credits });
+    }
+    if (action === "lookup") {
+      const lookup = await videoService.adminLookupUpstream({ jobId: req.params.id, upstreamTaskId: req.body?.upstreamTaskId || "" });
+      req.auditDetail = { jobId: req.params.id, action, upstreamTaskId: lookup.upstreamTaskId, upstreamStatus: lookup.upstream?.status };
+      return res.json({ lookup });
+    }
+    res.status(400).json({ error: "action 仅支持 sync、refund、recover、rerun 或 lookup" });
+  } catch (error) {
+    if (error instanceof VideoServiceError) {
+      return res.status(error.status).json({ error: error.message, code: error.code, upstreamError: error.upstreamError || undefined });
+    }
+    res.status(400).json({ error: error.message || "处理视频任务失败" });
+  }
+});
+
+app.post("/api/admin/video-jobs/lookup-upstream", async (req, res) => {
+  try {
+    requireAdmin(req);
+    const lookup = await videoService.adminLookupUpstream({
+      jobId: String(req.body?.jobId || "").trim(),
+      upstreamTaskId: String(req.body?.upstreamTaskId || "").trim()
+    });
+    res.json({ lookup });
   } catch (error) {
     if (error instanceof VideoServiceError) {
       return res.status(error.status).json({ error: error.message, code: error.code });
     }
-    res.status(400).json({ error: error.message || "处理视频任务失败" });
+    res.status(400).json({ error: error.message || "对上游查询失败" });
+  }
+});
+
+app.post("/api/admin/video-jobs/batch", async (req, res) => {
+  try {
+    requireAdmin(req);
+    req.auditAction = "admin_batch_video_jobs";
+    const mode = req.body?.mode === "lookup" ? "lookup" : "sync";
+    const batchResult = await videoService.adminBatchJobs(req.body?.ids, { mode });
+    req.auditDetail = { mode, count: Array.isArray(req.body?.ids) ? req.body.ids.length : 0, summary: batchResult.summary };
+    res.json(batchResult);
+  } catch (error) {
+    if (error instanceof VideoServiceError) {
+      return res.status(error.status).json({ error: error.message, code: error.code });
+    }
+    res.status(400).json({ error: error.message || "批量处理失败" });
   }
 });
 
